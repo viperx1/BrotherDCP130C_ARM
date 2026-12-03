@@ -880,6 +880,128 @@ detect_printer() {
     fi
 }
 
+# Persistent logging: keep a per-print record AFTER installation.
+# CUPS rotates access_log/error_log and (at LogLevel warn) writes no
+# page_log, so a 2nd user print cannot be proven later. This sets up:
+#   1. CUPS job history (PreserveJobHistory On, MaxJobs 500, LogLevel info)
+#      so `lpstat -W completed` and page_log survive reboots/rotation.
+#   2. A filter shim around brlpdwrapperdcp130c that appends one START/END
+#      pair per user print to /var/log/brother_dcp130c_prints.log.
+#   3. A logrotate config so the persistent log never fills the disk.
+# Idempotent: safe to re-run. Does not submit any jobs itself.
+setup_persistent_logging() {
+    log_info "Setting up persistent print logging..."
+    local persist_log="/var/log/brother_dcp130c_prints.log"
+    local cupsd_conf="/etc/cups/cupsd.conf"
+
+    # 1. Create the persistent log (survives CUPS rotation)
+    sudo touch "$persist_log" 2>/dev/null || true
+    sudo chown lp:adm "$persist_log" 2>/dev/null || sudo chown root:lp "$persist_log" 2>/dev/null || true
+    sudo chmod 640 "$persist_log" 2>/dev/null || true
+
+    # 2. CUPS history + log level so completed jobs stay queryable
+    if [[ -f "$cupsd_conf" ]]; then
+        sudo cp -n "$cupsd_conf" "${cupsd_conf}.bak-persist" 2>/dev/null || true
+        # LogLevel warn -> info (needed for page_log/job history; debug would be too noisy)
+        if grep -qi '^LogLevel warn' "$cupsd_conf"; then
+            sudo sed -i 's/^LogLevel .*/LogLevel info/' "$cupsd_conf"
+            log_info "CUPS LogLevel warn -> info (enables page_log)."
+        elif ! grep -qi '^LogLevel' "$cupsd_conf"; then
+            echo 'LogLevel info' | sudo tee -a "$cupsd_conf" > /dev/null
+        fi
+        # Keep completed-job history (lets `lpstat -W completed` prove a 2nd print)
+        if grep -qi '^PreserveJobHistory' "$cupsd_conf"; then
+            sudo sed -i 's/^PreserveJobHistory .*/PreserveJobHistory On/' "$cupsd_conf"
+        else
+            echo 'PreserveJobHistory On' | sudo tee -a "$cupsd_conf" > /dev/null
+        fi
+        # Keep job files off (save SD-card space) but retain history metadata
+        if grep -qi '^PreserveJobFiles' "$cupsd_conf"; then
+            sudo sed -i 's/^PreserveJobFiles .*/PreserveJobFiles No/' "$cupsd_conf"
+        else
+            echo 'PreserveJobFiles No' | sudo tee -a "$cupsd_conf" > /dev/null
+        fi
+        if grep -qi '^MaxJobs' "$cupsd_conf"; then
+            sudo sed -i 's/^MaxJobs .*/MaxJobs 500/' "$cupsd_conf"
+        else
+            echo 'MaxJobs 500' | sudo tee -a "$cupsd_conf" > /dev/null
+        fi
+    fi
+
+    # 3. Filter shim: wrap brlpdwrapperdcp130c so every USER print appends
+    #    START/END lines to the persistent log, then runs the real filter.
+    local filter_path=""
+    for cand in /usr/lib/cups/filter/brlpdwrapperdcp130c /usr/libexec/cups/filter/brlpdwrapperdcp130c; do
+        if [[ -f "$cand" ]] || [[ -L "$cand" ]]; then
+            filter_path="$cand"
+            break
+        fi
+    done
+    if [[ -n "$filter_path" ]]; then
+        # If an old Ghostscript wrapper backup exists (not our shim), keep behavior:
+        # our .real IS the real filter; only restore pre-shim backups once.
+        if grep -q 'persistent logging shim' "$filter_path" 2>/dev/null; then
+            log_info "Print-logging shim already installed at $filter_path."
+        else
+            # Move real filter aside (unless already backed up by a previous run)
+            if [[ ! -f "${filter_path}.real" ]]; then
+                sudo mv -f "$filter_path" "${filter_path}.real"
+            else
+                # .real exists from an older run without shim: keep .real as real,
+                # back up the stray file just in case, then proceed to wrap.
+                if ! grep -q 'persistent logging shim' "${filter_path}.real" 2>/dev/null; then
+                    sudo cp -f "$filter_path" "${filter_path}.pre-shim-bak" 2>/dev/null || true
+                    sudo mv -f "$filter_path" "${filter_path}.real" 2>/dev/null || true
+                fi
+            fi
+            # Install the shim (heredoc keeps installer self-contained)
+            sudo tee "$filter_path" > /dev/null << 'SHIM'
+#!/bin/sh
+# Brother DCP-130C persistent logging shim (installed by install_printer.sh).
+# Logs every user print, then runs the real Brother filter.
+PERSIST_LOG="/var/log/brother_dcp130c_prints.log"
+REAL="$(dirname "$0")/brlpdwrapperdcp130c.real"
+TS=$(date -Is 2>/dev/null || date)
+# CUPS filter args: job-id user title copies options [file]
+echo "$TS START job-id=$1 user=$2 title=$3 copies=$4 options=$5" >> "$PERSIST_LOG" 2>/dev/null || true
+"$REAL" "$@"
+RC=$?
+echo "$(date -Is 2>/dev/null || date) END job-id=$1 exit=$RC" >> "$PERSIST_LOG" 2>/dev/null || true
+exit $RC
+SHIM
+            sudo chmod 755 "$filter_path" 2>/dev/null || true
+            log_info "Installed print-logging shim at $filter_path."
+        fi
+    else
+        log_warn "Brother filter not found; persistent shim will be installed on next run after drivers."
+    fi
+
+    # 4. Logrotate so the persistent log never fills the Pi's SD card
+    if [[ -d /etc/logrotate.d ]]; then
+        sudo tee /etc/logrotate.d/brother_dcp130c > /dev/null << 'ROTATE'
+/var/log/brother_dcp130c_prints.log {
+    weekly
+    rotate 52
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 640 lp adm
+}
+ROTATE
+    fi
+
+    # 5. Restart CUPS once so LogLevel/history changes take effect.
+    #    No jobs are submitted here; existing queued jobs are left alone
+    #    (restart only if cupsd.conf was touched this run).
+    sudo systemctl restart cups 2>/dev/null || true
+    sleep 2
+
+    log_info "Persistent logging ready: $persist_log"
+    log_info "After install, every user print appends START/END lines there."
+    log_info "Check with: lpstat -W completed -o $PRINTER_NAME | cat $persist_log"
+}
+
 # Configure printer in CUPS
 configure_printer() {
     log_info "Configuring printer in CUPS..."
@@ -1160,7 +1282,12 @@ EOF
         log_info "Printer status: $printer_status"
         
         # Show all recent jobs for this printer
-        
+        # Instrumentation: snapshot queue immediately so a 2nd job can be
+        # proven queued (job IDs, timestamps, lpstat -o / lpq output).
+        log_info "Queue snapshot at $(date -Is):"
+        lpstat -o "$PRINTER_NAME" 2>&1 | while IFS= read -r line; do log_info "lpstat-o: $line"; done || true
+        lpq -P "$PRINTER_NAME" 2>&1 | while IFS= read -r line; do log_info "lpq: $line"; done || true
+
         # Check CUPS error log for new entries since we sent the job
         if [[ -f /var/log/cups/error_log ]]; then
             local new_log_entries
@@ -1249,6 +1376,8 @@ display_info() {
     log_info "To print a file, use: lpr -P $PRINTER_NAME <filename>"
     log_info "To check printer status: lpstat -p $PRINTER_NAME"
     log_info "To view print queue: lpq -P $PRINTER_NAME"
+    log_info "To see completed prints: lpstat -W completed -o $PRINTER_NAME"
+    log_info "Persistent print log (every user print): /var/log/brother_dcp130c_prints.log"
     log_info "To manage printer: http://localhost:631"
     echo
     log_info "If you were added to the lpadmin group, you may need to log out and back in."
@@ -1272,6 +1401,7 @@ main() {
     install_drivers
     detect_printer
     configure_printer
+    setup_persistent_logging
     test_print
     cleanup
 
