@@ -278,6 +278,16 @@ entries, clear the Android print service cache:
 
 **Settings → Apps → Default Print Service → Storage → Clear Cache**
 
+Root cause fixed in the installer: CUPS used to mint a fresh random
+`printer-uuid` on every re-install (queue delete+create), and Android kept
+each UUID as a separate RESTORED printer (phantom duplicates).
+`install_printer.sh` now generates one UUID per machine at install time,
+persists it to `/etc/brother_dcp130c_printer_uuid`, preserves the live
+queue UUID when present, and updates the queue in place instead of
+deleting it — so the identity no longer rotates. Note: the first run with
+this fix pins the UUID (one final rotation) — clear the Android cache once
+after upgrading.
+
 ### Scanner not detected
 - Ensure the device is powered on and connected via USB
 - Try a different USB cable or port
