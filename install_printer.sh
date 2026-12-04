@@ -43,13 +43,17 @@ log_debug() {
 
 # Variables
 PRINTER_NAME="Brother_DCP_130C"
-# Stable deterministic printer UUID (v5, DNS namespace + "Brother_DCP_130C").
+# Stable printer UUID, generated once at install time and persisted.
 # CUPS generates a new random UUID every time a queue is deleted/re-created,
 # and Android's FusedPrintersProvider caches every UUID it has ever seen as a
-# separate RESTORED (offline) printer -> 5x phantom duplicates in the print
-# dialog. Pinning one UUID and making configure_printer() idempotent keeps
-# the queue identity stable across re-installs/reboots.
-PRINTER_UUID="urn:uuid:2e45e348-0485-5569-8479-65e77c7ebccb"
+# separate RESTORED (offline) printer -> phantom duplicates in the print
+# dialog. We generate one UUID per machine, persist it to PRINTER_UUID_STATE_FILE,
+# preserve any existing printers.conf UUID, and pin it via ensure_stable_uuid()
+# so the queue identity stays fixed across re-installs/reboots.
+# (Never hardcoded: each Pi/installation gets its own UUID, avoiding
+# collisions if two such print servers share one LAN.)
+PRINTER_UUID=""
+PRINTER_UUID_STATE_FILE="/etc/brother_dcp130c_printer_uuid"
 TMP_DIR="/tmp/brother_dcp130c_install"
 PRINTER_SHARED=false
 
@@ -1012,7 +1016,97 @@ ROTATE
 # Stable UUID helpers: keep CUPS printer identity fixed across re-installs.
 # Background: CUPS assigns a fresh random printer-uuid on every queue
 # delete+create. Android caches each UUID as a separate RESTORED printer,
-# producing phantom duplicates. These helpers pin PRINTER_UUID instead.
+# producing phantom duplicates. These helpers generate one UUID per machine
+# at install time, persist it, preserve any existing printers.conf UUID,
+# and pin it instead.
+# is_valid_uuid_urn: return 0 iff $1 looks like urn:uuid:<uuid>.
+is_valid_uuid_urn() {
+    [[ "${1:-}" =~ ^urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+# generate_random_uuid_urn: print a fresh urn:uuid:... (v4 random).
+generate_random_uuid_urn() {
+    local raw=""
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        raw=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d ' \t\r\n' || true)
+    fi
+    if [[ -z "$raw" ]] && command -v uuidgen &>/dev/null; then
+        raw=$(uuidgen 2>/dev/null | tr -d ' \t\r\n' || true)
+    fi
+    if [[ -z "$raw" ]] && command -v python3 &>/dev/null; then
+        raw=$(python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null | tr -d ' \t\r\n' || true)
+    fi
+    if [[ "$raw" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+        echo "urn:uuid:$raw"
+        return 0
+    fi
+    return 1
+}
+
+# resolve_printer_uuid: pure priority logic, no sudo (testable).
+#   $1 = printers.conf path, $2 = state-file path. Prints chosen UUID.
+# Priority: existing printers.conf UUID > persisted state file.
+# Returns 1 when neither holds a valid UUID (caller must generate one).
+resolve_printer_uuid() {
+    local conf="$1"
+    local state_file="$2"
+    local u=""
+    u=$(get_printer_uuid_from_conf "$conf" "$PRINTER_NAME" 2>/dev/null || true)
+    if is_valid_uuid_urn "$u"; then
+        echo "$u"
+        return 0
+    fi
+    if [[ -f "$state_file" ]]; then
+        u=$(tr -d ' \t\r\n' < "$state_file" 2>/dev/null || true)
+        if is_valid_uuid_urn "$u"; then
+            echo "$u"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# load_or_generate_printer_uuid: set PRINTER_UUID for this machine.
+# Preserves the live printers.conf UUID when present (avoids one more
+# rotation), else reuses the persisted state file, else generates a fresh
+# UUID and persists it. Must run before any lpadmin queue changes.
+load_or_generate_printer_uuid() {
+    local conf="/etc/cups/printers.conf"
+    local conf_tmp state_tmp resolved
+    conf_tmp=$(mktemp)
+    state_tmp=$(mktemp)
+    sudo cat "$conf" > "$conf_tmp" 2>/dev/null || true
+    sudo cat "$PRINTER_UUID_STATE_FILE" > "$state_tmp" 2>/dev/null || true
+    # state_tmp may be empty; resolve handles missing/invalid gracefully
+    if [[ ! -s "$state_tmp" ]]; then
+        # point at the real state path semantics: resolve checks -f, so
+        # copy temp content to a temp file only if sudo read succeeded
+        : # (resolve reads conf_tmp + a file; use conf_tmp + state_tmp fallback below)
+    fi
+    resolved=$(resolve_printer_uuid "$conf_tmp" "$state_tmp" || true)
+    # resolve_printer_uuid reads state via -f; state_tmp always exists here,
+    # which is fine: empty/invalid content simply doesn't resolve.
+    rm -f "$conf_tmp" "$state_tmp"
+    if is_valid_uuid_urn "$resolved"; then
+        PRINTER_UUID="$resolved"
+        # Make sure the persistent state file matches (survives printers.conf wipes)
+        local persisted=""
+        persisted=$(sudo cat "$PRINTER_UUID_STATE_FILE" 2>/dev/null | tr -d ' \t\r\n' || true)
+        if [[ "$persisted" != "$PRINTER_UUID" ]]; then
+            echo "$PRINTER_UUID" | sudo tee "$PRINTER_UUID_STATE_FILE" > /dev/null
+            sudo chmod 644 "$PRINTER_UUID_STATE_FILE" 2>/dev/null || true
+        fi
+        log_info "Using stable printer UUID $PRINTER_UUID."
+        return 0
+    fi
+    PRINTER_UUID=$(generate_random_uuid_urn) || {
+        log_error "Could not generate a printer UUID."
+        return 1
+    }
+    echo "$PRINTER_UUID" | sudo tee "$PRINTER_UUID_STATE_FILE" > /dev/null
+    sudo chmod 644 "$PRINTER_UUID_STATE_FILE" 2>/dev/null || true
+    log_info "Generated new stable printer UUID $PRINTER_UUID (persisted to $PRINTER_UUID_STATE_FILE)."
+}
 # get_printer_uuid_from_conf: print the UUID for <printer> from <conf>.
 # Usage: get_printer_uuid_from_conf /etc/cups/printers.conf Brother_DCP_130C
 get_printer_uuid_from_conf() {
@@ -1111,6 +1205,7 @@ ensure_stable_uuid() {
     ' || true)
     if [[ "$verify" == "$PRINTER_UUID" ]]; then
         log_info "Stable printer UUID verified."
+        echo "$PRINTER_UUID" | sudo tee "$PRINTER_UUID_STATE_FILE" > /dev/null 2>&1 || true
     else
         log_warn "UUID verification failed (got '${verify:-none}'). CUPS may have rewritten the file."
     fi
@@ -1119,6 +1214,10 @@ ensure_stable_uuid() {
 # Configure printer in CUPS
 configure_printer() {
     log_info "Configuring printer in CUPS..."
+
+    # Resolve the per-machine stable UUID first (preserves live UUID,
+    # else reuses persisted state, else generates + persists a fresh one).
+    load_or_generate_printer_uuid
 
     # Remove any duplicate DCP-130C printers that may have been created
     # by a previous install or by the cupswrapper postinst before our

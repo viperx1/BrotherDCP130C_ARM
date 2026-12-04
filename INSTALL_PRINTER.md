@@ -260,7 +260,7 @@ Sets up the printer queue in CUPS:
 6. **Creates or updates the printer queue** — Uses `lpadmin -p` with the PPD, URI, and sharing options. If the queue already exists it is updated in place (no delete), preserving the CUPS `printer-uuid`.
 7. **Sets color mode defaults** — Configures `print-color-mode-supported=color,monochrome`
 8. **Sets as default printer** and enables the queue
-9. **Pins stable UUID** — `ensure_stable_uuid()` sets `/etc/cups/printers.conf` to the deterministic `urn:uuid:2e45e348-0485-5569-8479-65e77c7ebccb` (v5 of `Brother_DCP_130C`, with CUPS stopped) so re-installs never rotate the printer identity and Android stops accumulating RESTORED phantom entries.
+9. **Pins stable UUID** — resolves the per-machine UUID (live `printers.conf` UUID wins, else persisted `/etc/brother_dcp130c_printer_uuid`, else a fresh generated one that is then persisted) and writes it to `/etc/cups/printers.conf` (with CUPS stopped) so re-installs never rotate the printer identity and Android stops accumulating RESTORED phantom entries.
 
 ---
 
