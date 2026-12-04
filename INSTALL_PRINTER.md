@@ -257,9 +257,10 @@ Sets up the printer queue in CUPS:
    - Dynamic search via `find` and `lpinfo -m`
 4. **Patches the PPD** — Adds `APPrinterPreset` entries for print-color-mode mapping (allows Android/iOS to switch between color and monochrome)
 5. **Generates a fallback PPD** — If no Brother PPD is found, generates a basic PPD with standard page sizes, resolutions, and color modes
-6. **Creates the printer queue** — Uses `lpadmin -p` with the PPD, URI, and sharing options
+6. **Creates or updates the printer queue** — Uses `lpadmin -p` with the PPD, URI, and sharing options. If the queue already exists it is updated in place (no delete), preserving the CUPS `printer-uuid`.
 7. **Sets color mode defaults** — Configures `print-color-mode-supported=color,monochrome`
 8. **Sets as default printer** and enables the queue
+9. **Pins stable UUID** — `ensure_stable_uuid()` sets `/etc/cups/printers.conf` to the deterministic `urn:uuid:2e45e348-0485-5569-8479-65e77c7ebccb` (v5 of `Brother_DCP_130C`, with CUPS stopped) so re-installs never rotate the printer identity and Android stops accumulating RESTORED phantom entries.
 
 ---
 

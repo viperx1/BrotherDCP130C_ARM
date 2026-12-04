@@ -43,6 +43,13 @@ log_debug() {
 
 # Variables
 PRINTER_NAME="Brother_DCP_130C"
+# Stable deterministic printer UUID (v5, DNS namespace + "Brother_DCP_130C").
+# CUPS generates a new random UUID every time a queue is deleted/re-created,
+# and Android's FusedPrintersProvider caches every UUID it has ever seen as a
+# separate RESTORED (offline) printer -> 5x phantom duplicates in the print
+# dialog. Pinning one UUID and making configure_printer() idempotent keeps
+# the queue identity stable across re-installs/reboots.
+PRINTER_UUID="urn:uuid:2e45e348-0485-5569-8479-65e77c7ebccb"
 TMP_DIR="/tmp/brother_dcp130c_install"
 PRINTER_SHARED=false
 
@@ -1002,6 +1009,113 @@ ROTATE
     log_info "Check with: lpstat -W completed -o $PRINTER_NAME | cat $persist_log"
 }
 
+# Stable UUID helpers: keep CUPS printer identity fixed across re-installs.
+# Background: CUPS assigns a fresh random printer-uuid on every queue
+# delete+create. Android caches each UUID as a separate RESTORED printer,
+# producing phantom duplicates. These helpers pin PRINTER_UUID instead.
+# get_printer_uuid_from_conf: print the UUID for <printer> from <conf>.
+# Usage: get_printer_uuid_from_conf /etc/cups/printers.conf Brother_DCP_130C
+get_printer_uuid_from_conf() {
+    local conf="$1"
+    local printer="$2"
+    [[ -f "$conf" ]] || return 1
+    awk -v p="$printer" '
+        $1 == "<Printer" || $1 == "<DefaultPrinter" { n = $2; sub(/>$/, "", n); in_block = (n == p) }
+        in_block && $1 == "UUID" { print $2; exit }
+        $1 == "</Printer>" || $1 == "</DefaultPrinter>" { in_block = 0 }
+    ' "$conf"
+}
+
+# set_printer_uuid_in_conf: idempotently set UUID for <printer> in <conf>.
+# Replaces the existing UUID line or inserts one after "<Printer ...>".
+# Prints "changed" or "ok". Caller handles sudo / cups restart.
+set_printer_uuid_in_conf() {
+    local conf="$1"
+    local printer="$2"
+    local uuid="$3"
+    local current
+    current=$(get_printer_uuid_from_conf "$conf" "$printer" || true)
+    if [[ "$current" == "$uuid" ]]; then
+        echo "ok"
+        return 0
+    fi
+    if grep -Eq "^<(Default)?Printer $printer>" "$conf" 2>/dev/null; then
+        if awk -v p="$printer" '
+            $1 == "<Printer" || $1 == "<DefaultPrinter" { n = $2; sub(/>$/, "", n); in_block = (n == p) }
+            in_block && $1 == "UUID" { found = 1; exit }
+            $1 == "</Printer>" || $1 == "</DefaultPrinter>" { in_block = 0 }
+            END { exit !found }
+        ' "$conf"; then
+            # Replace existing UUID line within this printer block only
+            awk -v p="$printer" -v u="$uuid" '
+                $1 == "<Printer" || $1 == "<DefaultPrinter" { n = $2; sub(/>$/, "", n); in_block = (n == p) }
+                in_block && $1 == "UUID" { print "UUID " u; in_block = 0; next }
+                { print }
+            ' "$conf" > "${conf}.tmp" && mv "${conf}.tmp" "$conf"
+        else
+            # Insert UUID right after "<Printer ...>" / "<DefaultPrinter ...>"
+            awk -v p="$printer" -v u="$uuid" '
+                { print }
+                $1 == "<Printer" || $1 == "<DefaultPrinter" { n = $2; sub(/>$/, "", n); if (n == p) print "UUID " u }
+            ' "$conf" > "${conf}.tmp" && mv "${conf}.tmp" "$conf"
+        fi
+        echo "changed"
+    else
+        echo "missing"
+        return 1
+    fi
+}
+
+# ensure_stable_uuid: make the live CUPS queue use PRINTER_UUID.
+# Edits /etc/cups/printers.conf with cups stopped (required - cupsd
+# rewrites the file on shutdown), then restarts and verifies.
+ensure_stable_uuid() {
+    local conf="/etc/cups/printers.conf"
+    local current
+    current=$(sudo cat "$conf" 2>/dev/null | awk -v p="$PRINTER_NAME" '
+        $1 == "<Printer" || $1 == "<DefaultPrinter" { n = $2; sub(/>$/, "", n); in_block = (n == p) }
+        in_block && $1 == "UUID" { print $2; exit }
+        $1 == "</Printer>" || $1 == "</DefaultPrinter>" { in_block = 0 }
+    ' || true)
+    if [[ "$current" == "$PRINTER_UUID" ]]; then
+        log_info "Printer UUID already stable ($PRINTER_UUID)."
+        return 0
+    fi
+    if [[ -n "$current" ]]; then
+        log_info "Pinning printer UUID $current -> $PRINTER_UUID (prevents Android phantom duplicates)."
+    else
+        log_info "Setting printer UUID to stable value $PRINTER_UUID."
+    fi
+    sudo systemctl stop cups 2>/dev/null || true
+    sleep 1
+    sudo cp -n "$conf" "${conf}.bak-uuid" 2>/dev/null || true
+    # Reuse the pure helper on a temp copy, then install with sudo
+    local tmp
+    tmp=$(mktemp)
+    sudo cat "$conf" > "$tmp" 2>/dev/null || true
+    set_printer_uuid_in_conf "$tmp" "$PRINTER_NAME" "$PRINTER_UUID" > /dev/null || {
+        rm -f "$tmp"
+        sudo systemctl start cups 2>/dev/null || true
+        log_warn "Could not set stable UUID (printer block not found)."
+        return 1
+    }
+    sudo cp "$tmp" "$conf"
+    rm -f "$tmp"
+    sudo systemctl start cups 2>/dev/null || true
+    sleep 2
+    local verify
+    verify=$(sudo cat "$conf" 2>/dev/null | awk -v p="$PRINTER_NAME" '
+        $1 == "<Printer" || $1 == "<DefaultPrinter" { n = $2; sub(/>$/, "", n); in_block = (n == p) }
+        in_block && $1 == "UUID" { print $2; exit }
+        $1 == "</Printer>" || $1 == "</DefaultPrinter>" { in_block = 0 }
+    ' || true)
+    if [[ "$verify" == "$PRINTER_UUID" ]]; then
+        log_info "Stable printer UUID verified."
+    else
+        log_warn "UUID verification failed (got '${verify:-none}'). CUPS may have rewritten the file."
+    fi
+}
+
 # Configure printer in CUPS
 configure_printer() {
     log_info "Configuring printer in CUPS..."
@@ -1021,11 +1135,17 @@ configure_printer() {
     
     log_info "Printer URI: $PRINTER_URI"
     
-    # Remove existing printer if it exists
-    lpstat -p "$PRINTER_NAME" &>/dev/null && {
-        log_info "Removing existing printer configuration..."
-        sudo lpadmin -x "$PRINTER_NAME"
-    }
+    # Idempotent queue setup: update in place when the queue already exists
+    # instead of delete+recreate. Delete+create mints a fresh random
+    # printer-uuid, and Android caches every UUID as a separate RESTORED
+    # printer (phantom duplicates). lpadmin -p on an existing queue
+    # modifies it and preserves the UUID; ensure_stable_uuid() pins it
+    # afterwards regardless.
+    if lpstat -p "$PRINTER_NAME" &>/dev/null; then
+        log_info "Printer '$PRINTER_NAME' already exists - updating in place (preserves UUID)."
+    else
+        log_info "Creating printer '$PRINTER_NAME' (UUID will be pinned afterwards)."
+    fi
     
     # Search for PPD file in common locations
     local ppd_file=""
@@ -1096,6 +1216,8 @@ COLORPATCH
             sudo lpadmin -d "$PRINTER_NAME"
             sudo cupsenable "$PRINTER_NAME"
             sudo cupsaccept "$PRINTER_NAME"
+            # Pin stable UUID on this path too (early return)
+            ensure_stable_uuid
             log_info "Printer configured successfully."
             return
         fi
@@ -1211,6 +1333,9 @@ PPEOF
     # Enable the printer
     sudo cupsenable "$PRINTER_NAME"
     sudo cupsaccept "$PRINTER_NAME"
+
+    # Pin the stable UUID so re-installs never rotate the printer identity
+    ensure_stable_uuid
     
     log_info "Printer configured successfully."
 }
