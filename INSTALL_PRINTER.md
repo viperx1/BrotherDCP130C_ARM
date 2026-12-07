@@ -321,8 +321,20 @@ for each on every reload. The function rewrites only the choice names to
 `*DefaultResolution: 600dpi` — zero driver-behavior change. Idempotent
 (all-numeric PPDs left byte-identical; PPDs without a `*Resolution` block,
 e.g. this repo's generated fallback, untouched). Verify live with
-`sudo systemctl reload cups` then `grep -i 'Bad resolution'`
-`/var/log/cups/error_log` — zero new lines.
+`sudo systemctl restart cups` then `grep -i 'Bad resolution'`
+`/var/log/cups/error_log` — zero new lines. (Note: `reload` is not
+applicable to this Pi's cups unit; restart everywhere.)
+
+### `ensure_filter_ready()`
+
+Gate in `configure_printer()` on both queue-open paths (main `lpadmin -P`
+path and the `lpinfo -m` driver path), immediately before `cupsenable` /
+`cupsaccept`. Checks the Brother filter exists AND is executable (both
+known locations), then `cupsd -t` for config syntax. Either failure returns
+1 and the queue is never opened — jobs accepted into a filterless window
+die in the backend (the Dec 4 `brlpdwrapperdcp130c not available` incident).
+Check-only, mutates nothing; in-place updates make the window rare, but
+first-time installs still cross it. Accepts explicit paths (tests).
 
 ---
 

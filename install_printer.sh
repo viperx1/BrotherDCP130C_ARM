@@ -2060,6 +2060,46 @@ ensure_valid_resolution() {
     log_info "PPD Resolution block rewritten to numeric DPI in $ppd."
 }
 
+# ensure_filter_ready: post-install gate before the queue accepts jobs.
+# Proven need 2026-12-04 (see PLAN_PRINTER_SIDE_FIXES.md §6): error_log showed
+# `File /usr/lib/cups/filter/brlpdwrapperdcp130c not available` during a
+# queue delete+create window - jobs accepted in that window die in the
+# backend. In-place updates (stable-UUID) mostly avoid it, but first-time
+# installs still have the window. The gate checks the filter exists AND is
+# executable, then `cupsd -t` for config syntax; on either failure it returns
+# 1 WITHOUT running cupsaccept, so configure_printer() aborts before the
+# queue opens (callers bail out on failure).
+# Accepts explicit paths (tests); defaults to both known filter locations.
+# Rollback: none needed - check only, mutates nothing.
+ensure_filter_ready() {
+    local candidates=("$@")
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        candidates=(/usr/lib/cups/filter/brlpdwrapperdcp130c /usr/libexec/cups/filter/brlpdwrapperdcp130c)
+    fi
+    local found="" c
+    for c in "${candidates[@]}"; do
+        if [[ -x "$c" ]]; then
+            found="$c"
+            break
+        fi
+    done
+    if [[ -z "$found" ]]; then
+        log_error "Brother filter missing or not executable (${candidates[*]}); refusing to open the queue (cupsaccept skipped)."
+        return 1
+    fi
+    log_info "Brother filter ready: $found."
+    if command -v cupsd >/dev/null 2>&1; then
+        if sudo cupsd -t 2>/dev/null; then
+            log_info "cupsd -t: configuration syntax OK."
+        else
+            log_error "cupsd -t failed; refusing to open the queue (cupsaccept skipped)."
+            return 1
+        fi
+    else
+        log_info "cupsd not present; skipping syntax check."
+    fi
+}
+
 configure_printer() {
     log_info "Configuring printer in CUPS..."
 
@@ -2173,7 +2213,10 @@ COLORPATCH
                 -o ColorModel=RGB
 
             # Debug: verify options were set
-            
+
+            # Gate §6: filter + config must be sane before this queue opens.
+            ensure_filter_ready || return 1
+
             sudo lpadmin -d "$PRINTER_NAME"
             sudo cupsenable "$PRINTER_NAME"
             sudo cupsaccept "$PRINTER_NAME"
@@ -2295,7 +2338,10 @@ PPEOF
     fi
 
     # Debug: verify PPD options are visible to CUPS
-    
+
+    # Gate §6: filter + config must be sane before this queue opens.
+    ensure_filter_ready || return 1
+
     # Set as default printer
     sudo lpadmin -d "$PRINTER_NAME"
     
