@@ -9,11 +9,38 @@ set -e  # Exit on error
 
 # Enable debug mode via --debug flag or DEBUG=1 environment variable
 DEBUG="${DEBUG:-0}"
+# IPP encryption mode: unencrypted (default, preserves current behavior) or
+# self-signed (generate server.crt/key and enable IPPS). See
+# PLAN_ENCRYPTION_IPP.md. Overridable via --encryption=<mode> flag.
+ENCRYPTION_MODE="${ENCRYPTION_MODE:-unencrypted}"
+# Optional overrides (used by tests and advanced setups):
+#   CUPSD_CONF   - path to cupsd.conf (default /etc/cups/cupsd.conf)
+#   CUPS_SSL_DIR - path to CUPS ssl dir (default /etc/cups/ssl)
+#   ENCRYPTION_IP - LAN IP to put in the self-signed cert SAN
+#                  (default: first address from `hostname -I`, fallback 192.168.0.54)
 for arg in "$@"; do
     if [[ "$arg" == "--debug" ]]; then
         DEBUG=1
     fi
+    case "$arg" in
+        --encryption=unencrypted|--encryption=self-signed)
+            ENCRYPTION_MODE="${arg#--encryption=}"
+            ;;
+    esac
 done
+# Handle space-separated form: --encryption <mode>
+_prev=""
+for arg in "$@"; do
+    if [[ "$_prev" == "--encryption" ]]; then
+        case "$arg" in
+            unencrypted|self-signed)
+                ENCRYPTION_MODE="$arg"
+                ;;
+        esac
+    fi
+    _prev="$arg"
+done
+unset _prev
 
 # Colors for output
 RED='\033[0;31m'
@@ -307,6 +334,585 @@ install_dependencies() {
     log_info "Dependencies installed successfully."
 }
 
+# IPP encryption mode helpers (see PLAN_ENCRYPTION_IPP.md).
+# Modes: unencrypted (default) keeps DefaultEncryption IfRequested and does
+# not manage certificates; self-signed installs a generated server.crt|key
+# (SANs: DNS BrotherDCP130C.local + LAN IP) at the hardcoded live names
+# <hostname>.crt/.key that this CUPS build (2.4.10+rpt, GnuTLS) actually
+# serves, so IPPS works after one CA install per client.
+# Proven on the Pi 2026-12-07: ServerCertificate/ServerKey are IGNORED here
+# (cupsd.conf: deprecation warning; cups-files.conf: still serves
+# <hostname>.crt) - only the <hostname>.crt/.key files matter.
+# All cupsd.conf lines added by the installer are guarded by markers so
+# re-running with the opposite --encryption flag only replaces the marked
+# block; live cert files are tracked via .pre-brother backups (rollback).
+IPP_MARK_BEGIN="# --- Brother IPP encryption ---"
+IPP_MARK_END="# --- End Brother IPP encryption ---"
+
+# parse_encryption_args: validate --encryption flag values.
+# Usage: parse_encryption_args "$@" (or single mode string).
+# Sets ENCRYPTION_MODE on success, returns 1 on invalid input.
+parse_encryption_args() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            --encryption=unencrypted|unencrypted)
+                ENCRYPTION_MODE="unencrypted"
+                ;;
+            --encryption=self-signed|self-signed)
+                ENCRYPTION_MODE="self-signed"
+                ;;
+            --encryption=*)
+                log_error "Invalid --encryption mode: '${a#--encryption=}'. Use unencrypted or self-signed."
+                return 1
+                ;;
+            --encryption)
+                # Space-separated form handled by top-level loop; bare flag
+                # here means the value follows - accept silently.
+                ;;
+            --debug|--help|-h)
+                ;;
+        esac
+    done
+    if [[ "$ENCRYPTION_MODE" != "unencrypted" && "$ENCRYPTION_MODE" != "self-signed" ]]; then
+        log_error "Invalid ENCRYPTION_MODE='$ENCRYPTION_MODE'. Use unencrypted or self-signed."
+        return 1
+    fi
+    return 0
+}
+
+# _ipp_conf_path: echo effective cupsd.conf (test override via CUPSD_CONF).
+_ipp_conf_path() {
+    echo "${CUPSD_CONF:-/etc/cups/cupsd.conf}"
+}
+
+# _ipp_ssl_dir: echo effective CUPS ssl dir (test override via CUPS_SSL_DIR).
+_ipp_ssl_dir() {
+    echo "${CUPS_SSL_DIR:-/etc/cups/ssl}"
+}
+
+# _ipp_use_sudo: return 0 when path needs sudo (system path under /etc/).
+_ipp_use_sudo() {
+    case "$1" in
+        /etc/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# _ipp_hostname_base: short hostname used by CUPS for its live cert files.
+# Override with CUPS_HOST_CERT_NAME (tests). Never empty.
+_ipp_hostname_base() {
+    local base="${CUPS_HOST_CERT_NAME:-}"
+    if [[ -z "$base" ]]; then
+        base=$(hostname 2>/dev/null | cut -d. -f1 || true)
+    fi
+    if [[ -z "$base" ]]; then
+        base="BrotherDCP130C"
+    fi
+    echo "$base"
+}
+
+# _ipp_fingerprint: print SHA256 fingerprint of a PEM cert (empty on failure).
+_ipp_fingerprint() {
+    openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//'
+}
+
+# _ipp_cert_ip_san: print first IP Address from a cert's SAN (empty if none).
+_ipp_cert_ip_san() {
+    openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | grep -oE 'IP Address:[0-9.]+' | head -n 1 | cut -d: -f2
+}
+
+# _ipp_ensure_canonical_cert: generate server.crt/key if missing, regenerate
+# on LAN-IP drift, warn when expiry is near. Args: cert key host lan_ip ssl_sudo
+_ipp_ensure_canonical_cert() {
+    local cert="$1" key="$2" host="$3" lan_ip="$4" ssl_sudo="$5"
+    if [[ ! -f "$cert" || ! -f "$key" ]]; then
+        if ! command -v openssl &>/dev/null; then
+            log_error "openssl not found; cannot generate self-signed certificate."
+            return 1
+        fi
+        log_info "Generating self-signed cert for $host ($lan_ip)..."
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+                -keyout "$key" -out "$cert" \
+                -subj "/CN=$host" \
+                -addext "subjectAltName=DNS:$host,IP:$lan_ip" 2>/dev/null
+            $ssl_sudo chmod 640 "$key" "$cert" 2>/dev/null || true
+            $ssl_sudo chgrp lp "$key" "$cert" 2>/dev/null || true
+        else
+            openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+                -keyout "$key" -out "$cert" \
+                -subj "/CN=$host" \
+                -addext "subjectAltName=DNS:$host,IP:$lan_ip" 2>/dev/null
+            chmod 640 "$key" "$cert" 2>/dev/null || true
+        fi
+        log_info "Self-signed certificate created: $cert"
+    else
+        local cert_ip
+        cert_ip=$(_ipp_cert_ip_san "$cert" || true)
+        if [[ -n "$lan_ip" && -n "$cert_ip" && "$cert_ip" != "$lan_ip" ]]; then
+            log_warn "LAN IP drift: cert carries IP $cert_ip but LAN is $lan_ip; regenerating."
+            if [[ -n "$ssl_sudo" ]]; then
+                $ssl_sudo mv -f "$cert" "${cert}.prev" 2>/dev/null || true
+                $ssl_sudo mv -f "$key" "${key}.prev" 2>/dev/null || true
+            else
+                mv -f "$cert" "${cert}.prev" 2>/dev/null || true
+                mv -f "$key" "${key}.prev" 2>/dev/null || true
+            fi
+            _ipp_ensure_canonical_cert "$cert" "$key" "$host" "$lan_ip" "$ssl_sudo"
+            return $?
+        fi
+        log_info "Reusing existing IPPS certificate: $cert"
+    fi
+    # Tighten permissions (system paths only; harmless no-op elsewhere).
+    if [[ -n "$ssl_sudo" ]]; then
+        $ssl_sudo chmod 640 "$key" "$cert" 2>/dev/null || true
+        $ssl_sudo chgrp lp "$key" "$cert" 2>/dev/null || true
+    fi
+    # Warn well before expiry (825-day certs outlive attention spans).
+    if ! openssl x509 -in "$cert" -noout -checkend $((90 * 86400)) 2>/dev/null; then
+        log_warn "IPPS certificate expires within 90 days ($cert). Rotate: delete server.crt/key and re-run with --encryption=self-signed."
+    fi
+}
+
+# _ipp_install_live_cert: publish the canonical cert at the hardcoded live
+# names <hostname>.crt/.key that this CUPS build actually serves.
+# Backs up foreign live files once (*.pre-brother) before replacing.
+# Args: cert key live_cert live_key ssl_sudo
+_ipp_install_live_cert() {
+    local cert="$1" key="$2" live_cert="$3" live_key="$4" ssl_sudo="$5"
+    if [[ "$live_cert" == "$cert" ]]; then
+        return 0
+    fi
+    local can_fp cur_fp need_install=0
+    can_fp=$(_ipp_fingerprint "$cert" || true)
+    if [[ -f "$live_cert" && -f "$live_key" ]]; then
+        cur_fp=$(_ipp_fingerprint "$live_cert" || true)
+        if [[ "$cur_fp" != "$can_fp" ]]; then
+            if [[ ! -f "${live_cert}.pre-brother" ]]; then
+                log_info "Backing up pre-existing live cert to ${live_cert}.pre-brother"
+                if [[ -n "$ssl_sudo" ]]; then
+                    $ssl_sudo cp -n "$live_cert" "${live_cert}.pre-brother" 2>/dev/null || true
+                    $ssl_sudo cp -n "$live_key" "${live_key}.pre-brother" 2>/dev/null || true
+                else
+                    cp -n "$live_cert" "${live_cert}.pre-brother" 2>/dev/null || true
+                    cp -n "$live_key" "${live_key}.pre-brother" 2>/dev/null || true
+                fi
+            fi
+            need_install=1
+        fi
+    else
+        need_install=1
+    fi
+    if [[ "$need_install" == "1" ]]; then
+        log_info "Installing Brother IPPS cert as live CUPS identity: $live_cert"
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo cp -f "$cert" "$live_cert"
+            $ssl_sudo cp -f "$key" "$live_key"
+            $ssl_sudo chmod 640 "$live_cert" "$live_key" 2>/dev/null || true
+            $ssl_sudo chgrp lp "$live_cert" "$live_key" 2>/dev/null || true
+        else
+            cp -f "$cert" "$live_cert"
+            cp -f "$key" "$live_key"
+            chmod 640 "$live_cert" "$live_key" 2>/dev/null || true
+        fi
+    else
+        log_info "Live CUPS cert already ours: $live_cert"
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo chmod 640 "$live_cert" "$live_key" 2>/dev/null || true
+            $ssl_sudo chgrp lp "$live_cert" "$live_key" 2>/dev/null || true
+        fi
+    fi
+}
+
+# _ipp_restore_live_cert: rollback for --encryption=unencrypted. Restores
+# .pre-brother backups when present; removes OUR live copies (fingerprints
+# match canonical) so CUPS falls back to its default identity; never touches
+# foreign files. Args: cert live_cert live_key ssl_sudo
+_ipp_restore_live_cert() {
+    local cert="$1" live_cert="$2" live_key="$3" ssl_sudo="$4"
+    if [[ "$live_cert" == "$cert" ]]; then
+        return 0
+    fi
+    if [[ -f "${live_cert}.pre-brother" ]]; then
+        log_info "Rollback: restoring pre-Brother live cert from ${live_cert}.pre-brother"
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo mv -f "${live_cert}.pre-brother" "$live_cert"
+            $ssl_sudo mv -f "${live_key}.pre-brother" "$live_key" 2>/dev/null || true
+        else
+            mv -f "${live_cert}.pre-brother" "$live_cert"
+            mv -f "${live_key}.pre-brother" "$live_key" 2>/dev/null || true
+        fi
+        return 0
+    fi
+    local can_fp cur_fp
+    can_fp=$(_ipp_fingerprint "$cert" || true)
+    if [[ -f "$live_cert" ]]; then
+        cur_fp=$(_ipp_fingerprint "$live_cert" || true)
+    else
+        cur_fp=""
+    fi
+    if [[ -n "$cur_fp" && -n "$can_fp" && "$cur_fp" == "$can_fp" ]]; then
+        log_info "Rollback: removing our live cert copies ($live_cert); CUPS falls back to its default identity."
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo rm -f "$live_cert" "$live_key"
+        else
+            rm -f "$live_cert" "$live_key"
+        fi
+    elif [[ -f "$live_cert" ]]; then
+        log_info "Live cert files are foreign and unbacked-up; leaving untouched: $live_cert"
+    fi
+}
+
+# _ipp_verify_served_cert: compare the cert CUPS actually serves on
+# localhost:631 against the expected live file. The tripwire for the
+# "cupsd ignores ServerCertificate" class of bug. Returns 0 on match.
+_ipp_verify_served_cert() {
+    local live_cert="$1"
+    local want_fp got_fp
+    want_fp=$(_ipp_fingerprint "$live_cert" || true)
+    if [[ -z "$want_fp" ]]; then
+        log_warn "Cannot read live cert for served-identity check: $live_cert"
+        return 1
+    fi
+    got_fp=$(echo | openssl s_client -connect localhost:631 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//' || true)
+    if [[ -z "$got_fp" ]]; then
+        log_warn "Could not fetch served TLS cert from localhost:631 for identity check."
+        return 1
+    fi
+    if [[ "$got_fp" == "$want_fp" ]]; then
+        log_info "Served-identity check passed: cupsd serves $live_cert."
+        return 0
+    fi
+    log_warn "Served-identity MISMATCH: cupsd serves [$got_fp] but live file is [$want_fp] ($live_cert)."
+    log_warn "This CUPS build selects certs by <hostname>.crt filename; check /etc/cups/ssl/ contents."
+    return 1
+}
+
+# ensure_ipp_encryption_mode: idempotent IPP/IPPS configuration.
+# Reads ENCRYPTION_MODE (unencrypted|self-signed). Uses CUPSD_CONF,
+# CUPS_SSL_DIR, ENCRYPTION_IP, ENCRYPTION_HOST, CUPS_HOST_CERT_NAME overrides
+# when set (tests). On this CUPS build the live TLS identity is the file
+# /etc/cups/ssl/<hostname>.crt/.key - ServerCertificate/ServerKey directives
+# are ignored, so self-signed mode installs our cert at those live names.
+ensure_ipp_encryption_mode() {
+    local mode="${ENCRYPTION_MODE:-unencrypted}"
+    local conf ssl_dir cert key host lan_ip live_base live_cert live_key
+    conf=$(_ipp_conf_path)
+    ssl_dir=$(_ipp_ssl_dir)
+    cert="$ssl_dir/server.crt"
+    key="$ssl_dir/server.key"
+    live_base=$(_ipp_hostname_base)
+    live_cert="$ssl_dir/${live_base}.crt"
+    live_key="$ssl_dir/${live_base}.key"
+    host="${ENCRYPTION_HOST:-BrotherDCP130C.local}"
+    lan_ip="${ENCRYPTION_IP:-}"
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip="192.168.0.54"
+    fi
+
+    case "$mode" in
+        unencrypted|self-signed) ;;
+        *)
+            log_error "Invalid ENCRYPTION_MODE='$mode'. Use unencrypted or self-signed."
+            return 1
+            ;;
+    esac
+
+    local use_sudo=""
+    if _ipp_use_sudo "$conf"; then
+        use_sudo="sudo"
+    fi
+    local ssl_sudo=""
+    if _ipp_use_sudo "$ssl_dir"; then
+        ssl_sudo="sudo"
+    fi
+
+    if [[ ! -f "$conf" ]]; then
+        log_warn "cupsd.conf not found at $conf; creating minimal config for IPP encryption."
+        if [[ -n "$use_sudo" ]]; then
+            echo "# CUPS scheduler configuration (created by Brother installer)" | $use_sudo tee "$conf" > /dev/null
+        else
+            echo "# CUPS scheduler configuration (created by Brother installer)" > "$conf"
+        fi
+    fi
+
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cp -n "$conf" "${conf}.bak-ipp" 2>/dev/null || true
+    else
+        [[ -f "${conf}.bak-ipp" ]] || cp -n "$conf" "${conf}.bak-ipp" 2>/dev/null || true
+    fi
+
+    if [[ "$mode" == "self-signed" ]]; then
+        log_info "Setting up self-signed IPPS certificate (mode: self-signed)..."
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo mkdir -p "$ssl_dir" 2>/dev/null || true
+        else
+            mkdir -p "$ssl_dir" 2>/dev/null || true
+        fi
+        _ipp_ensure_canonical_cert "$cert" "$key" "$host" "$lan_ip" "$ssl_sudo" || return 1
+        _ipp_install_live_cert "$cert" "$key" "$live_cert" "$live_key" "$ssl_sudo"
+        _ipp_write_block "$conf" "$mode" "$use_sudo"
+        if [[ -n "$use_sudo" ]] && $use_sudo grep -q '^ServerCertificate' /etc/cups/cups-files.conf 2>/dev/null; then
+            log_warn "cups-files.conf contains ServerCertificate lines; this CUPS build serves <hostname>.crt regardless - check its contents."
+        fi
+        log_info "IPPS enabled via live cert $live_cert: clients that trust the CA get zero prompts; others fall back to IPP."
+    else
+        log_info "Using documented-unencrypted IPP mode (DefaultEncryption IfRequested)."
+        log_debug "Clients that never saw a trusted IPPS cert fall back to plain IPP (see PLAN_ENCRYPTION_IPP.md)."
+        _ipp_restore_live_cert "$cert" "$live_cert" "$live_key" "$ssl_sudo"
+        _ipp_write_block "$conf" "$mode" "$use_sudo"
+        log_info "IPP encryption mode: unencrypted (expect the one-time 'allow unencrypted' prompt per phone, see README)."
+    fi
+
+    # Validate + reload when touching the live system config.
+    if [[ -n "$use_sudo" ]]; then
+        if command -v cupsd &>/dev/null; then
+            if $use_sudo cupsd -t 2>/dev/null; then
+                log_info "cupsd -t: configuration syntax OK."
+            else
+                log_warn "cupsd -t reported a problem; check $conf."
+            fi
+        fi
+        if command -v systemctl &>/dev/null; then
+            $use_sudo systemctl restart cups 2>/dev/null || log_warn "Could not restart CUPS; run: sudo systemctl restart cups"
+            sleep 1
+        fi
+        if [[ "$mode" == "self-signed" ]]; then
+            _ipp_verify_served_cert "$live_cert" || log_warn "Served-identity check failed (see above); TLS still works but clients may see the wrong identity."
+        fi
+    fi
+}
+
+# _ipp_write_block: replace or append the marked encryption block.
+# The block carries ONLY DefaultEncryption: on this CUPS build
+# ServerCertificate/ServerKey directives are ignored (the live identity is
+# the file /etc/cups/ssl/<hostname>.crt/.key), and writing them only emits
+# deprecation warnings. Old blocks containing those lines are replaced
+# wholesale on rewrite, which also migrates 1st-generation installs.
+# Args: conf mode use_sudo
+_ipp_write_block() {
+    local conf="$1" mode="$2" use_sudo="$3"
+    local tmp block_tmp
+    tmp=$(mktemp)
+    block_tmp=$(mktemp)
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cat "$conf" > "$tmp" 2>/dev/null || cat "$conf" > "$tmp" || true
+    else
+        cat "$conf" > "$tmp" || true
+    fi
+    {
+        echo "$IPP_MARK_BEGIN"
+        echo "DefaultEncryption IfRequested"
+        if [[ "$mode" == "self-signed" ]]; then
+            echo "# Live TLS identity: /etc/cups/ssl/<hostname>.crt/.key"
+            echo "# (this CUPS build serves those files; ServerCertificate is ignored)"
+        else
+            echo "# Plain-IPP fallback mode: clients without the CA use unencrypted IPP."
+        fi
+        echo "$IPP_MARK_END"
+    } > "$block_tmp"
+
+    if grep -qF "$IPP_MARK_BEGIN" "$tmp"; then
+        # Replace existing marked block (rollback-safe: only our lines).
+        awk -v begin="$IPP_MARK_BEGIN" -v end="$IPP_MARK_END" -v block="$block_tmp" '
+            $0 == begin { inblock=1; while ((getline line < block) > 0) print line; next }
+            $0 == end { inblock=0; next }
+            !inblock { print }
+        ' "$tmp" > "${tmp}.new" && mv "${tmp}.new" "$tmp"
+    else
+        # Normalize any pre-existing DefaultEncryption outside our block so
+        # the effective value is IfRequested, then append our marked block.
+        # (ServerCertificate/ServerKey lines are deliberately never written:
+        # this CUPS build ignores them. A 1st-generation marker block that
+        # still carries them is replaced wholesale by the branch above.)
+        if grep -q '^DefaultEncryption' "$tmp"; then
+            sed -i 's/^DefaultEncryption .*/DefaultEncryption IfRequested/' "$tmp"
+        fi
+        cat "$block_tmp" >> "$tmp"
+        # $tmp without trailing newline handling: ensure file ends with newline
+        tail -c1 "$tmp" | read -r _ || echo "" >> "$tmp"
+    fi
+
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cp "$tmp" "$conf"
+    else
+        cp "$tmp" "$conf"
+    fi
+    rm -f "$tmp" "$block_tmp" "${tmp}.new"
+}
+
+# verify_ipp_encryption: check IPP (and IPPS in self-signed mode) responds.
+# Uses ipptool when available; never fails the install on missing ipptool.
+verify_ipp_encryption() {
+    local mode="${ENCRYPTION_MODE:-unencrypted}"
+    local printer="${PRINTER_NAME:-Brother_DCP_130C}"
+    local testfile="/usr/share/cups/ipptool/get-printer-attributes.test"
+    if ! command -v ipptool &>/dev/null; then
+        log_warn "ipptool not found; skipping IPP verification (install cups-tests to enable)."
+        return 0
+    fi
+    if [[ ! -f "$testfile" ]]; then
+        testfile=$(find /usr/share/cups /usr/share/doc -name 'get-printer-attributes.test' 2>/dev/null | head -n 1)
+    fi
+    if [[ -z "${testfile:-}" || ! -f "$testfile" ]]; then
+        log_warn "ipptool test file not found; skipping IPP verification."
+        return 0
+    fi
+    log_info "Verifying IPP: ipptool ipp://localhost:631/printers/$printer ..."
+    if ipptool -v "ipp://localhost:631/printers/$printer" "$testfile" 2>&1 | grep -q "successful-ok"; then
+        log_info "IPP verification passed (successful-ok)."
+    else
+        log_warn "IPP verification did not return successful-ok; check CUPS and queue $printer."
+    fi
+    if [[ "$mode" == "self-signed" ]]; then
+        log_info "Verifying IPPS: ipptool ipps://localhost:631/printers/$printer ..."
+        if ipptool -X -v "ipps://localhost:631/printers/$printer" "$testfile" 2>&1 | grep -q "successful-ok"; then
+            log_info "IPPS verification passed (successful-ok)."
+        else
+            log_warn "IPPS verification failed; did you trust the CA on the client?"
+        fi
+        # Tripwire: confirm cupsd serves OUR live file, not a stale identity.
+        _ipp_verify_served_cert "$(_ipp_ssl_dir)/$(_ipp_hostname_base).crt" || true
+    fi
+}
+
+# _ipp_build_cert_webroot: build the static CA landing page.
+# Pure file operations (testable): copies the live cert, writes url.txt,
+# index.html (Polish) and qr.png (when qrencode is available).
+# Args: webroot live_cert lan_ip
+_ipp_build_cert_webroot() {
+    local webroot="$1" live_cert="$2" lan_ip="$3"
+    local pagedir="$webroot/printercert"
+    local page_url="http://$lan_ip/printercert/"
+    local fp printer_host today
+    mkdir -p "$pagedir" 2>/dev/null || return 1
+    if [[ ! -f "$live_cert" ]]; then
+        log_warn "Live cert not found ($live_cert); landing page skipped."
+        return 1
+    fi
+    cp -f "$live_cert" "$pagedir/server.crt" 2>/dev/null || return 1
+    chmod 644 "$pagedir/server.crt" 2>/dev/null || true
+    echo -n "$page_url" > "$pagedir/url.txt" 2>/dev/null || true
+    fp=$(_ipp_fingerprint "$live_cert" || true)
+    printer_host=$(_ipp_hostname_base)
+    today=$(date +%Y-%m-%d 2>/dev/null || echo "")
+    cat > "$pagedir/index.html" << PAGE
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Certyfikat drukarki Brother DCP-130C</title>
+<style>body{font-family:sans-serif;max-width:40em;margin:1em auto;padding:0 1em;line-height:1.5} .btn{display:inline-block;background:#1a73e8;color:#fff !important;padding:.8em 1.4em;border-radius:.5em;text-decoration:none;font-size:1.2em} code{background:#eee;padding:.2em .4em;word-break:break-all} img{border:1px solid #ccc}</style>
+</head>
+<body>
+<h1>Certyfikat drukarki Brother DCP-130C</h1>
+<p>Zeskanowano kod QR drukarki. <b>Zainstaluj certyfikat raz</b> — potem każde drukowanie działa bez żadnych pytań i potwierdzeń.</p>
+<p><a class="btn" href="server.crt" download="BrotherDCP130C-server.crt">Zainstaluj certyfikat drukarki</a></p>
+<h2>Android</h2>
+<ol>
+<li>Pobierz certyfikat przyciskiem powyżej.</li>
+<li>Otwórz <b>Ustawienia → Zabezpieczenia i prywatność → Więcej ustawień zabezpieczeń → Instaluj certyfikaty → Certyfikat CA</b> (nazwy pozycji mogą się nieznacznie różnić w zależności od telefonu).</li>
+<li>Wybierz pobrany plik i potwierdź. Ostrzeżenie o monitorowaniu sieci oznacza, że ten certyfikat będzie potwierdzał tożsamość drukarki w Twojej sieci — dokładnie o to chodzi.</li>
+</ol>
+<h2>iPhone / iPad</h2>
+<ol>
+<li>Pobierz certyfikat, otwórz go i zainstaluj profil.</li>
+<li>Włącz pełne zaufanie: <b>Ustawienia → Ogólne → To urządzenie → Ustawienia zaufania certyfikatów</b>.</li>
+</ol>
+<h2>Sprawdź odcisk (zabezpieczenie przed podmianą naklejki)</h2>
+<p>Po instalacji porównaj odcisk palca certyfikatu z poniższym:</p>
+<p><code>SHA-256: $fp</code></p>
+<p>Musi być identyczny. W razie wątpliwości rozstrzyga odcisk wydrukowany przez instalator na Raspberry Pi.</p>
+<h2>Drukarka</h2>
+<ul>
+<li>Nazwa w sieci: <b>$printer_host</b>, kolejka: <b>$PRINTER_NAME</b>, adres: <b>$lan_ip</b> (strona wygenerowana $today).</li>
+<li>Drukarka pojawia się sama w oknie drukowania (wykrywanie sieciowe) — nic więcej nie trzeba konfigurować.</li>
+</ul>
+<p><img src="qr.png" alt="Kod QR do tej strony" width="200"></p>
+</body>
+</html>
+PAGE
+    chmod 644 "$pagedir/index.html" "$pagedir/url.txt" 2>/dev/null || true
+    if command -v qrencode &>/dev/null; then
+        # -s 10 -m 4: ~330px, scannable even after B&W inkjet dither, still small.
+        qrencode -o "$pagedir/qr.png" -s 10 -m 4 "$page_url" 2>/dev/null || log_warn "qrencode failed; QR code not generated."
+        chmod 644 "$pagedir/qr.png" 2>/dev/null || true
+    else
+        log_warn "qrencode not found; landing page works but qr.png was not generated."
+    fi
+    log_info "Certificate landing page ready: $page_url (fingerprint ${fp:-unknown})."
+}
+
+# setup_cert_landing_page: serve the CA + Polish onboarding page on port 80.
+# Tiny static endpoint: python3 http.server as nobody (CAP_NET_BIND_SERVICE),
+# webroot holds only printercert/{index.html,server.crt,qr.png,url.txt}.
+# The QR sticker on the printer encodes http://<lan-ip>/printercert/.
+setup_cert_landing_page() {
+    local webroot="${CERT_WEBROOT:-/usr/local/share/brother-printer-cert}"
+    local unitdir="${CERT_SYSTEMD_DIR:-/etc/systemd/system}"
+    local unit="$unitdir/brother-printer-cert.service"
+    local lan_ip="${ENCRYPTION_IP:-}"
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip="192.168.0.54"
+    fi
+    log_info "Setting up certificate landing page at http://$lan_ip/printercert/ ..."
+    local use_sudo=""
+    if [[ "$webroot" == "/usr/local/share/brother-printer-cert" && "$unitdir" == "/etc/systemd/system" ]]; then
+        use_sudo="sudo"
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        if ! command -v qrencode &>/dev/null; then
+            log_info "Installing qrencode for QR code generation..."
+            sudo apt-get install -y qrencode 2>&1 | tail -2 || log_warn "Could not install qrencode; continuing without QR image."
+        fi
+        $use_sudo mkdir -p "$webroot" 2>/dev/null || true
+        $use_sudo chmod 755 "$webroot" 2>/dev/null || true
+    else
+        mkdir -p "$webroot" 2>/dev/null || true
+    fi
+    # Build the page (runs as root on the Pi, so live-cert reads never fail
+    # on permissions; world-readable webroot by design - cert is public).
+    local live_cert
+    live_cert="$(_ipp_ssl_dir)/$(_ipp_hostname_base).crt"
+    if ! _ipp_build_cert_webroot "$webroot" "$live_cert" "$lan_ip"; then
+        log_warn "Landing page build failed; skipping cert endpoint."
+        return 1
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo tee "$unit" > /dev/null << UNIT
+[Unit]
+Description=Brother DCP-130C printer certificate landing page (port 80)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/usr/bin/python3 -m http.server 80 --directory $webroot
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        $use_sudo systemctl daemon-reload 2>/dev/null || true
+        $use_sudo systemctl enable --now brother-printer-cert 2>/dev/null \
+            || log_warn "Could not start brother-printer-cert; run: sudo systemctl enable --now brother-printer-cert"
+    else
+        log_info "(test mode) unit file skipped; page built at $webroot/printercert/"
+    fi
+}
+
 # Enable and start CUPS service
 setup_cups_service() {
     log_info "Setting up CUPS service..."
@@ -344,6 +950,13 @@ setup_cups_service() {
                 sudo sed -i '/^Port 631/a ServerAlias *' "$cupsd_conf" 2>/dev/null \
                     || echo 'ServerAlias *' | sudo tee -a "$cupsd_conf" > /dev/null
             fi
+
+            # IPP encryption mode (see PLAN_ENCRYPTION_IPP.md). Runs right
+            # after the ServerAlias block so TLS/DefaultEncryption is in place
+            # before the final CUPS restart at the end of this function.
+            # Uses CUPSD_CONF override when set (tests); defaults to the live
+            # $cupsd_conf otherwise.
+            CUPSD_CONF="${CUPSD_CONF:-$cupsd_conf}" ensure_ipp_encryption_mode
 
             # Enable sharing in cupsd.conf
             if grep -q '^Browsing' "$cupsd_conf"; then
@@ -391,6 +1004,15 @@ setup_cups_service() {
         # Restart CUPS to apply configuration changes
         log_info "Restarting CUPS to apply sharing configuration..."
         sudo systemctl restart cups
+    fi
+
+    # Ensure IPP encryption mode even for local-only installs (no sharing).
+    # When sharing was enabled the mode was already applied after the
+    # ServerAlias block above; this second call is a no-op in that case
+    # (idempotent) and ensures local-only queues still get
+    # DefaultEncryption IfRequested.
+    if [[ "${PRINTER_SHARED:-false}" != true ]]; then
+        ensure_ipp_encryption_mode
     fi
     
     log_info "CUPS service is running."
@@ -1592,6 +2214,8 @@ display_info() {
         log_info "         Settings > Apps > Default Print Service > Storage > Clear Cache"
         if [[ -n "$ip_addr" ]]; then
             log_info "CUPS web interface: http://${ip_addr}:631"
+            log_info "Certificate onboarding (Polish, QR-ready): http://${ip_addr}/printercert/"
+            log_info "QR sticker image: /usr/local/share/brother-printer-cert/printercert/qr.png"
         fi
     else
         log_info "Printer sharing: DISABLED (local only)"
@@ -1611,6 +2235,9 @@ display_info() {
 main() {
     log_info "Starting Brother DCP-130C printer driver installation..."
     echo
+
+    parse_encryption_args "$@" || exit 1
+    log_info "IPP encryption mode: $ENCRYPTION_MODE (override with --encryption=unencrypted|self-signed)"
     
     check_root
     check_architecture
@@ -1626,6 +2253,8 @@ main() {
     detect_printer
     configure_printer
     setup_persistent_logging
+    verify_ipp_encryption || true
+    setup_cert_landing_page || true
     test_print
     cleanup
 

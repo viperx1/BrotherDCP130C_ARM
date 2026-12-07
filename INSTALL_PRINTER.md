@@ -21,6 +21,7 @@ This document explains in detail what `install_printer.sh` does at every stage. 
 13. [Test Print](#13-test-print)
 14. [Cleanup](#14-cleanup)
 15. [Display Summary](#15-display-summary)
+16. [IPP Encryption Mode](#16-ipp-encryption-mode)
 
 ---
 
@@ -138,6 +139,8 @@ The function modifies `/etc/cups/cupsd.conf`:
 | Add `Allow @LOCAL` to `<Location />` and `<Location /printers>` | Allow LAN clients to access the printer |
 
 Then installs and enables **Avahi daemon** for mDNS/Bonjour printer discovery, and restarts CUPS to apply changes.
+
+**IPP encryption:** after the `ServerAlias` block the script calls `ensure_ipp_encryption_mode()` (see [16. IPP Encryption Mode](#16-ipp-encryption-mode)). The mode is selected with `--encryption=unencrypted` (default) or `--encryption=self-signed`. Even for local-only installs the function runs once at the end of `setup_cups_service()` so `DefaultEncryption IfRequested` is always present.
 
 ---
 
@@ -299,3 +302,58 @@ Shows a summary of the completed installation:
 - Reminder about lpadmin group re-login
 
 The main function also performs a **final duplicate printer cleanup** and CUPS restart before displaying the summary.
+
+---
+
+## 16. IPP Encryption Mode
+
+### `ensure_ipp_encryption_mode()`
+
+**Background (proven 2026-12-07, see `PLAN_ENCRYPTION_IPP.md`):** Android's Default Print Service discovers both `_ipp` and `_ipps` from our Avahi advertisement and tries IPPS first. With no trusted TLS identity, the phone holds the job and shows an "Allow unencrypted?" prompt instead of opening `192.168.0.54:631`. If the user misses that prompt, a packet capture shows mDNS queries only and zero TCP connections to port 631 — the printer looks dead even though CUPS is fine.
+
+**Key platform finding (proven same night, see investigation in PR):** this CUPS build (`2.4.10+rpt`, GnuTLS) **ignores `ServerCertificate`/`ServerKey`** — in `cupsd.conf` (deprecation warning) *and* in `cups-files.conf` (silently). It always serves `/etc/cups/ssl/<hostname>.crt` + `.key` (here: `BrotherDCP130C.crt/.key`), auto-generating them on first TLS contact (`CreateSelfSignedCerts yes` default). Verified by fingerprint: after wiring both config files and restarting (fresh PIDs), `s_client` still showed the old cert; symlinking our cert to the hardcoded names flipped the served identity immediately.
+
+**Two modes** (select with `./install_printer.sh --encryption=<mode>`, default `unencrypted`):
+
+| Mode | Pi effect | Client experience |
+|------|-----------|-------------------|
+| `unencrypted` (default) | Ensures `DefaultEncryption IfRequested` in `cupsd.conf`. Manages no certificates. | One "allow unencrypted" tap per phone (see README), then printing works. Never zero-prompt. |
+| `self-signed` | Generates `/etc/cups/ssl/server.crt|key` (RSA 2048, 825 days, `CN=BrotherDCP130C.local`, SANs `DNS:BrotherDCP130C.local,IP:<lan-ip>`, `CA:TRUE`), then **installs copies at the hardcoded live names** `BrotherDCP130C.crt/.key` (the files CUPS actually serves). Pre-existing live files are backed up once to `*.pre-brother`. No `ServerCertificate` lines are written anywhere (they are ignored and only emit warnings). | After the CA is installed once per device: **zero prompts, first try** — `.local`/hostname clients validate via DNS SAN, IP-based clients (Windows by IP) via IP SAN. |
+
+**Implementation notes:**
+
+- The `cupsd.conf` marker block (`# --- Brother IPP encryption ---`) carries only `DefaultEncryption IfRequested` plus comments. Re-running with the opposite flag replaces just that block; file rollback for `--encryption=unencrypted` restores `*.pre-brother` backups (or removes our live copies when no backup exists) and never touches foreign files.
+- Self-signed mode also handles **LAN-IP drift** (regenerates when the cert's IP SAN no longer matches, keeping a `.prev` copy) and **warns when expiry is < 90 days** (rotate: delete `server.crt/key` and re-run).
+- After every live restart the installer runs a **served-identity check**: it compares the fingerprint served on `localhost:631` (`s_client`) with the live file. A mismatch fails loudly instead of silently serving a stale identity — the tripwire for this whole class of bug.
+- Overrides for testing/advanced setups: `CUPSD_CONF`, `CUPS_SSL_DIR`, `ENCRYPTION_IP`, `ENCRYPTION_HOST`, `CUPS_HOST_CERT_NAME` environment variables.
+- `main()` validates the flag via `parse_encryption_args()` and logs the active mode; after `configure_printer()` it runs `verify_ipp_encryption()` (IPP + IPPS `successful-ok` plus served-identity check).
+
+**Verify:**
+
+```bash
+# Served identity must equal the live file (catches ignored-directive regressions)
+LIVE=/etc/cups/ssl/$(hostname | cut -d. -f1).crt
+sudo openssl x509 -in $LIVE -noout -fingerprint -sha256
+echo | openssl s_client -connect localhost:631 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256   # must match
+# Both modes: plain IPP must return successful-ok
+ipptool -v ipp://localhost:631/printers/Brother_DCP_130C \
+  /usr/share/cups/ipptool/get-printer-attributes.test
+# Self-signed mode only: IPPS with trust must also return successful-ok
+ipptool -X -v ipps://localhost:631/printers/Brother_DCP_130C \
+  /usr/share/cups/ipptool/get-printer-attributes.test
+cupsd -t
+grep -A4 'Brother IPP encryption' /etc/cups/cupsd.conf
+ls -l /etc/cups/ssl/
+```
+
+**Rollback:** re-run the installer with the opposite flag (`sudo ./install_printer.sh --encryption=unencrypted` or `--encryption=self-signed`). The marker block is replaced and live cert files are restored/removed as described above; then `cupsd -t` and a CUPS restart confirm.
+
+### Certificate landing page + QR sticker (`setup_cert_landing_page()`)
+
+To make *obtaining* the CA effortless (trust itself stays a deliberate one-time user tap — Android mandates it), the installer serves a static onboarding page at **`http://<lan-ip>/printercert/`** (port 80, tiny `python3 http.server` as `nobody` with only `CAP_NET_BIND_SERVICE`, webroot holds just `printercert/{index.html,server.crt,qr.png,url.txt}`). The page is in **Polish** and contains: a big certificate-install button, the SHA-256 fingerprint for the sticker-swap cross-check, 3-step Android/iOS instructions, and the note that the printer already appears in the print dialog by itself.
+
+- The QR sticker encodes `http://<lan-ip>/printercert/` (`qrencode -s 10 -m 4`, ~330 px — scannable after B&W inkjet dither). The PNG is built into the page itself (`qr.png`), so it can be printed from any browser: `qr.png` is also listed in the install summary (`/usr/local/share/brother-printer-cert/printercert/qr.png`).
+- The `server.crt` copy is refreshed on every run (rotation-safe); the QR encodes only the URL, so rotation never invalidates printed stickers.
+- Stable IP required: get a router DHCP reservation for the Pi, or the QR URL and the cert's IP SAN go stale on IP change (the installer regenerates the cert on drift, but the sticker would still point at the old IP).
+- `main()` runs this after `verify_ipp_encryption()`; failures are warn-only and never break printing.
