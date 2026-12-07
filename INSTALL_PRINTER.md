@@ -265,6 +265,36 @@ Sets up the printer queue in CUPS:
 8. **Sets as default printer** and enables the queue
 9. **Pins stable UUID** — resolves the per-machine UUID (live `printers.conf` UUID wins, else persisted `/etc/brother_dcp130c_printer_uuid`, else a fresh generated one that is then persisted) and writes it to `/etc/cups/printers.conf` (with CUPS stopped) so re-installs never rotate the printer identity and Android stops accumulating RESTORED phantom entries.
 
+### `ensure_color_renderer()`
+
+Runs right after `configure_printer()` in `main()`. Defaults the per-queue
+PDF→PostScript renderer to Ghostscript:
+
+- **Why:** the chain is `pdftopdf → pdftops (Poppler default) →
+  brlpdwrapperdcp130c → usb`, and Poppler `pdftops` cannot produce grayscale
+  PostScript. B&W jobs (`print-color-mode=monochrome`) logged `Poppler is not
+  able to convert to grayscale/monochrome PostScript` and printed in color /
+  dithered wrong — even though the `BRMonoColor=BrMono` option translation
+  arrives correctly (rendering vs option are orthogonal; the grayscale patch
+  is untouched).
+- **How:** `lpadmin -p Brother_DCP_130C -o pdftops-renderer=gs`. Verified on
+  the Pi (cups-filters 1.28.17) that `pdftops` honors the **job** option
+  `pdftops-renderer` (accepted values `gs/pdftops/mupdf/hybrid`, from binary
+  strings) but defines **no PPD keyword** — so a per-queue default is the
+  only persistent route. Queue defaults ride along as job options; per-job
+  `-o pdftops-renderer=` still overrides.
+- **Selection:** `COLOR_RENDERER` env forces `gs|mupdf|pdftops|hybrid`
+  (`poppler` accepted as an alias for `pdftops`, the engine's real keyword)
+  as an explicit override; when unset, auto-detect
+  prefers `gs`, then `mupdf` (`mutool`), else warns and leaves Poppler.
+  Idempotent (skips `lpadmin` when already set), no CUPS restart needed.
+  Rollback: `lpadmin -p Brother_DCP_130C -R pdftops-renderer` (or
+  `COLOR_RENDERER=pdftops` and re-run).
+- **Proven 2026-12-07:** with the default set, a B&W PDF (`-o
+  print-color-mode=monochrome`) completes with zero Poppler warnings; the
+  same file with explicit `-o pdftops-renderer=poppler` reproduces the
+  warning (mechanism check); a color print completes unchanged.
+
 ---
 
 ## 13. Test Print

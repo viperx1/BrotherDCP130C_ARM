@@ -2134,6 +2134,64 @@ PPEOF
     log_info "Printer configured successfully."
 }
 
+# ensure_color_renderer: default the PDF->PostScript renderer to Ghostscript.
+# Proven 2026-12-07 (see PLAN_COLOR_CONVERSION.md): the chain is
+# pdftopdf -> pdftops (Poppler default) -> brlpdwrapperdcp130c -> usb, and
+# Poppler pdftops cannot produce grayscale PostScript, so B&W jobs
+# (print-color-mode=monochrome) log "Poppler is not able to convert to
+# grayscale/monochrome PostScript" and print in color / dither wrong - even
+# though the BRMonoColor=BrMono option translation (grayscale patch above)
+# arrives correctly. Rendering and option translation are orthogonal.
+# cups-filters pdftops (1.28.x, verified on Pi via strings: accepted values
+# gs/pdftops/mupdf/hybrid) honors the JOB option "pdftops-renderer" but
+# defines NO PPD keyword, so the only persistent route is a per-queue
+# default: lpadmin -p <queue> -o pdftops-renderer=gs. Queue defaults ride
+# along as job options; per-job -o pdftops-renderer= still overrides.
+# (The Poppler engine's keyword is "pdftops" - the filter binary's name, not
+# "poppler": an invalid value is rejected with 'Invalid value for
+# "pdftops-renderer"' and falls back to Poppler behavior. Proven 2026-12-07
+# with Job 74.)
+# Idempotent: skips lpadmin when the default already matches. No CUPS
+# restart needed (no cupsd.conf change). Rollback: lpadmin -p <queue> -R
+# pdftops-renderer (or COLOR_RENDERER=poppler and re-run).
+# COLOR_RENDERER env forces a value (gs|mupdf|pdftops|hybrid, with poppler
+# accepted as an alias for pdftops) - used by tests and as an explicit
+# override/rollback knob; when unset, auto-detect prefers
+# gs, then mupdf (mutool), else warns and leaves Poppler in place.
+ensure_color_renderer() {
+    local printer="${PRINTER_NAME:-Brother_DCP_130C}"
+    local want="${COLOR_RENDERER:-}"
+    if [[ -z "$want" ]]; then
+        if command -v gs >/dev/null 2>&1; then
+            want="gs"
+        elif command -v mutool >/dev/null 2>&1; then
+            want="mupdf"
+        else
+            log_warn "No Ghostscript (gs) or MuPDF (mutool) found; leaving Poppler pdftops renderer (B&W jobs may warn)."
+            return 0
+        fi
+    fi
+    case "$want" in
+        gs|mupdf|pdftops|hybrid) ;;
+        poppler) want="pdftops" ;; # alias: the Poppler engine's keyword is the filter name
+        *)
+            log_warn "Ignoring unknown COLOR_RENDERER='$want' (want gs|mupdf|pdftops|hybrid)."
+            return 0
+            ;;
+    esac
+    local opts
+    opts=$(lpoptions -p "$printer" 2>/dev/null || true)
+    if [[ "$opts" == *"pdftops-renderer=$want "* || "$opts" == *"pdftops-renderer=$want" ]]; then
+        log_info "PDF renderer already defaulted to '$want' on '$printer'."
+        return 0
+    fi
+    if sudo lpadmin -p "$printer" -o "pdftops-renderer=$want" 2>/dev/null; then
+        log_info "PDF renderer defaulted to '$want' on '$printer' (per-job -o pdftops-renderer= still overrides)."
+    else
+        log_warn "Could not set pdftops-renderer=$want on '$printer'; B&W jobs may keep the Poppler warning."
+    fi
+}
+
 # Test print
 test_print() {
     log_info "Testing printer..."
@@ -2325,6 +2383,7 @@ main() {
     install_drivers
     detect_printer
     configure_printer
+    ensure_color_renderer
     setup_persistent_logging
     verify_ipp_encryption || true
     setup_cert_landing_page || true
