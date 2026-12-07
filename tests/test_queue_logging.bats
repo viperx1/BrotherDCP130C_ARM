@@ -90,3 +90,7 @@ EOF
     run grep -q 'lpstat-o:' "$SCRIPT"
     [[ "$status" -eq 0 ]]
 }
+
+@test "verify_queue.sh is executable (runs as ./verify_queue.sh --yes on Pi)" {
+    [[ -x "$PROJECT_ROOT/verify_queue.sh" ]]
+}
