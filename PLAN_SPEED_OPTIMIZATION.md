@@ -81,3 +81,26 @@ Wrong pairs emit `ERROR: Reading pixels failed` but still produce output
   before/after each fix; real print eyeball for 300/Fast + mono.
 - `./verify_queue.sh --yes` still PASS (sequential IDs, both visible).
 - Full `bats` sweep green.
+
+## 6. Production proof 2026-12-08 (jobs 80–85, tiny text, same payload class)
+
+All live on Pi `main@5cb1356` + uncommitted speed patches (v2 cache +
+mapping + PPD trim to 150/300/600, `cupsd -t` OK, queue idle/enabled).
+Zero `error|fail|not available|Reading pixels` for every job below;
+each has `page_log` entry + `brlpdwrapper START/END exit=0`.
+
+| Job | Options | START→END | Result |
+|-----|---------|-----------|--------|
+| 80 | default 600 (cache path unwritable `/var/cache`, miss) | 00:36:20→00:36:46 = 26s | baseline miss; exposed lp permission bug |
+| 81 | default 600 (cache primed, path fixed) | 00:38:08→00:38:35 = 27s | miss, wrote `/var/cache/cups/…` (lp:lp) |
+| 82 | same effective opts, new job-uuid/title (hit) | 00:38:56→00:39:11 = 15s | **HIT saves 12s**; normalization proven (volatile-only diff) |
+| 83 | `-o Resolution=300dpi` | 00:39:26→00:39:47 = 21s | RCFILE `300/Fast`, no Reading-pixels; mapping proven both ways (back to 600/Normal on job 84) |
+| 84 | verify_queue job1 (default) | 00:40:38→00:41:07 = 29s | miss (key order-fix changed canonical form) |
+| 85 | verify_queue job2 (default) | 00:41:07→00:41:24 = 17s | hit, clean key `finishings=3 … Copies=1` (no `date-` fragments); zero errors |
+
+`./verify_queue.sh --yes` PASS: sequential 84→85, both visible
+simultaneously; WARN `no Print-Job` is the known Create-Job artifact.
+PPD live trimmed 6→3 choices (`lpoptions` shows `150dpi 300dpi *600dpi`).
+USER EYEBALL PENDING at printer: text pages proof_b (600/miss), proof_c
+(600/hit), proof_d (300dpi/Fast) + 2 verify pages — please confirm the
+300dpi page reads cleanly vs the 600dpi pages before the mapping merges.
