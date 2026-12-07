@@ -21,3 +21,14 @@
   correctness is at stake. Never run bulk print loops.
 - Record every proof in `PLAN_SPEED_OPTIMIZATION.md` §5 with job IDs,
   `START/END` timestamps, and `error_log` verdict. No merge without it.
+
+## Merge gate: production verification first
+
+- No code branch merges to `main` until its work is verified in production
+  on the Pi (live queue `Brother_DCP_130C`, real print(s) per the proof
+  standard above, `cupsd -t` clean, queue idle/enabled afterwards).
+- Docs-only branches (`AGENTS.md`, `PLAN_*.md`, `README.md`, `INSTALL_*.md`
+  prose) may merge without a print, but must still keep the full `bats`
+  sweep green.
+- Each fix ships individually: separate branch, `--no-ff` merge, push
+  branch + `main`. Never bundle unrelated fixes to skip the gate.
