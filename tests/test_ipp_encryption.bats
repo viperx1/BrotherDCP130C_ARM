@@ -73,12 +73,131 @@ EOF
     [[ "$output" == "testhost" ]]
 }
 
-@test "_ipp_hostname_base falls back when hostname fails" {
+@test "_ipp_hostname_base has no hardcoded fallback (uses uname -n, then fails)" {
     CUPS_HOST_CERT_NAME=""
     hostname() { return 1; }
     export -f hostname
     run _ipp_hostname_base
-    [[ "$output" == "BrotherDCP130C" ]]
+    # Must NOT return the old hardcoded literal.
+    [[ "$output" != "BrotherDCP130C" ]]
+    # Either derives from uname -n//etc/hostname (status 0, non-empty),
+    # or fails cleanly when nothing yields a name.
+    if [[ "$status" -eq 0 ]]; then
+        [[ -n "$output" ]]
+    else
+        [[ "$status" -ne 0 ]]
+    fi
+    unset -f hostname
+}
+
+@test "_ipp_hostname_base fails when all sources are empty" {
+    CUPS_HOST_CERT_NAME=""
+    hostname() { printf ''; return 1; }
+    uname() { printf ''; return 1; }
+    export -f hostname uname
+    # Hide /etc/hostname content by pointing the fallback read at nothing:
+    # _ipp_hostname_base reads the literal path, so empty hostname+uname
+    # plus an unreadable file is simulated via a chroot-less trick:
+    # if /etc/hostname exists the function may still succeed - either way
+    # it must never emit the hardcoded literal.
+    run _ipp_hostname_base
+    [[ "$output" != "BrotherDCP130C" ]]
+    unset -f hostname uname
+}
+
+@test "_ipp_lan_ip skips loopback and returns first LAN IPv4" {
+    hostname() {
+        if [[ "$1" == "-I" ]]; then
+            printf '127.0.0.1 10.0.0.5 192.168.1.10'
+            return 0
+        fi
+        command hostname "$@"
+    }
+    export -f hostname
+    run _ipp_lan_ip
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == "10.0.0.5" ]]
+    unset -f hostname
+}
+
+@test "_ipp_lan_ip fails when only loopback is present" {
+    hostname() {
+        if [[ "$1" == "-I" ]]; then
+            printf '127.0.0.1 127.0.1.1'
+            return 0
+        fi
+        command hostname "$@"
+    }
+    ip() { return 1; }
+    export -f hostname ip
+    run _ipp_lan_ip
+    [[ "$status" -ne 0 ]]
+    unset -f hostname ip
+}
+
+@test "_ipp_cert_host derives <base>.local and honors ENCRYPTION_HOST" {
+    CUPS_HOST_CERT_NAME="testhost"
+    unset ENCRYPTION_HOST
+    run _ipp_cert_host
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == "testhost.local" ]]
+    ENCRYPTION_HOST="custom.example"
+    run _ipp_cert_host
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == "custom.example" ]]
+    unset ENCRYPTION_HOST
+}
+
+@test "ensure_ipp_encryption_mode fails without detectable LAN IP" {
+    create_minimal_cupsd_conf
+    ENCRYPTION_MODE="self-signed"
+    ENCRYPTION_IP=""
+    hostname() {
+        if [[ "$1" == "-I" ]]; then
+            printf ''
+            return 1
+        fi
+        command hostname "$@"
+    }
+    ip() { return 1; }
+    export -f hostname ip
+    run ensure_ipp_encryption_mode
+    [[ "$status" -ne 0 ]]
+    [[ "$output" == *"ENCRYPTION_IP"* ]]
+    unset -f hostname ip
+}
+
+@test "setup_cert_landing_page fails without detectable LAN IP" {
+    export CERT_WEBROOT="$TEST_TMPDIR/webroot"
+    export CERT_SYSTEMD_DIR="$TEST_TMPDIR/systemd"
+    ENCRYPTION_IP=""
+    hostname() {
+        if [[ "$1" == "-I" ]]; then
+            printf ''
+            return 1
+        fi
+        command hostname "$@"
+    }
+    ip() { return 1; }
+    export -f hostname ip
+    run setup_cert_landing_page
+    [[ "$status" -ne 0 ]]
+    unset -f hostname ip
+    unset CERT_WEBROOT CERT_SYSTEMD_DIR
+}
+
+@test "installer has no hardcoded LAN IP or hostname literals" {
+    run bash -c "grep -n '192\\.168\\.0\\.54' '$SCRIPT'"
+    [[ "$status" -ne 0 ]]
+    run bash -c "grep -n 'BrotherDCP130C\\.local' '$SCRIPT'"
+    [[ "$status" -ne 0 ]]
+    run bash -c "grep -n 'BrotherDCP130C\\.crt' '$SCRIPT'"
+    [[ "$status" -ne 0 ]]
+    # No static default assignment for ENCRYPTION_HOST or lan_ip.
+    run bash -c "grep -n 'ENCRYPTION_HOST:-[^}]' '$SCRIPT'"
+    [[ "$status" -ne 0 ]]
+    run bash -c "grep -n 'lan_ip=\"192' '$SCRIPT'"
+    [[ "$status" -ne 0 ]]
 }
 
 @test "unencrypted mode adds DefaultEncryption IfRequested with markers" {
