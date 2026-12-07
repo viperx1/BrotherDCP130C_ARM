@@ -309,25 +309,33 @@ The main function also performs a **final duplicate printer cleanup** and CUPS r
 
 ### `ensure_ipp_encryption_mode()`
 
-**Background (proven 2026-12-07, see `PLAN_ENCRYPTION_IPP.md`):** Android's Default Print Service discovers both `_ipp` and `_ipps` from our Avahi advertisement and tries IPPS first. With no `ServerCertificate` configured, the TLS handshake cannot be trusted, so the phone holds the job and shows an "Allow unencrypted?" prompt instead of opening `192.168.0.54:631`. If the user misses that prompt, a packet capture shows mDNS queries only and zero TCP connections to port 631 — the printer looks dead even though CUPS is fine.
+**Background (proven 2026-12-07, see `PLAN_ENCRYPTION_IPP.md`):** Android's Default Print Service discovers both `_ipp` and `_ipps` from our Avahi advertisement and tries IPPS first. With no trusted TLS identity, the phone holds the job and shows an "Allow unencrypted?" prompt instead of opening `192.168.0.54:631`. If the user misses that prompt, a packet capture shows mDNS queries only and zero TCP connections to port 631 — the printer looks dead even though CUPS is fine.
+
+**Key platform finding (proven same night, see investigation in PR):** this CUPS build (`2.4.10+rpt`, GnuTLS) **ignores `ServerCertificate`/`ServerKey`** — in `cupsd.conf` (deprecation warning) *and* in `cups-files.conf` (silently). It always serves `/etc/cups/ssl/<hostname>.crt` + `.key` (here: `BrotherDCP130C.crt/.key`), auto-generating them on first TLS contact (`CreateSelfSignedCerts yes` default). Verified by fingerprint: after wiring both config files and restarting (fresh PIDs), `s_client` still showed the old cert; symlinking our cert to the hardcoded names flipped the served identity immediately.
 
 **Two modes** (select with `./install_printer.sh --encryption=<mode>`, default `unencrypted`):
 
-| Mode | `cupsd.conf` effect | Client experience |
-|------|---------------------|-------------------|
-| `unencrypted` (default, recommended for trusted LAN) | Ensures `DefaultEncryption IfRequested` is present. No certificates. The `_ipps` TXT `TLS=1.2` advertisement is cosmetic without a `ServerCertificate`, so clients fall back to plain IPP. | One "allow unencrypted" tap per phone (see README troubleshooting), then first-try printing. |
-| `self-signed` | Generates `/etc/cups/ssl/server.crt|key` (RSA 2048, 825 days, `CN=BrotherDCP130C.local`, SANs `DNS:BrotherDCP130C.local,IP:<lan-ip>`), sets `chmod 640` / `chgrp lp`, and writes `ServerCertificate` + `ServerKey` into `cupsd.conf`. | Zero per-print prompts after the CA is installed once per client (Android/iOS "install CA" steps in README). |
+| Mode | Pi effect | Client experience |
+|------|-----------|-------------------|
+| `unencrypted` (default) | Ensures `DefaultEncryption IfRequested` in `cupsd.conf`. Manages no certificates. | One "allow unencrypted" tap per phone (see README), then printing works. Never zero-prompt. |
+| `self-signed` | Generates `/etc/cups/ssl/server.crt|key` (RSA 2048, 825 days, `CN=BrotherDCP130C.local`, SANs `DNS:BrotherDCP130C.local,IP:<lan-ip>`, `CA:TRUE`), then **installs copies at the hardcoded live names** `BrotherDCP130C.crt/.key` (the files CUPS actually serves). Pre-existing live files are backed up once to `*.pre-brother`. No `ServerCertificate` lines are written anywhere (they are ignored and only emit warnings). | After the CA is installed once per device: **zero prompts, first try** — `.local`/hostname clients validate via DNS SAN, IP-based clients (Windows by IP) via IP SAN. |
 
 **Implementation notes:**
 
-- All lines added by the installer are guarded by `# --- Brother IPP encryption ---` / `# --- End Brother IPP encryption ---` markers. Re-running with the opposite `--encryption` flag replaces only the marked block (rollback-safe); unrelated directives such as `ServerAlias *` are left untouched.
-- The function is called from `setup_cups_service()` right after the `ServerAlias` block (and once more at the end for local-only installs), so the sharing-config CUPS restart picks the change up. It runs `cupsd -t` to validate syntax and restarts CUPS when it touches the live `/etc/cups/cupsd.conf`.
-- Overrides for testing/advanced setups: `CUPSD_CONF`, `CUPS_SSL_DIR`, `ENCRYPTION_IP`, `ENCRYPTION_HOST` environment variables.
-- `main()` validates the flag via `parse_encryption_args()` and logs the active mode; after `configure_printer()` it runs `verify_ipp_encryption()`.
+- The `cupsd.conf` marker block (`# --- Brother IPP encryption ---`) carries only `DefaultEncryption IfRequested` plus comments. Re-running with the opposite flag replaces just that block; file rollback for `--encryption=unencrypted` restores `*.pre-brother` backups (or removes our live copies when no backup exists) and never touches foreign files.
+- Self-signed mode also handles **LAN-IP drift** (regenerates when the cert's IP SAN no longer matches, keeping a `.prev` copy) and **warns when expiry is < 90 days** (rotate: delete `server.crt/key` and re-run).
+- After every live restart the installer runs a **served-identity check**: it compares the fingerprint served on `localhost:631` (`s_client`) with the live file. A mismatch fails loudly instead of silently serving a stale identity — the tripwire for this whole class of bug.
+- Overrides for testing/advanced setups: `CUPSD_CONF`, `CUPS_SSL_DIR`, `ENCRYPTION_IP`, `ENCRYPTION_HOST`, `CUPS_HOST_CERT_NAME` environment variables.
+- `main()` validates the flag via `parse_encryption_args()` and logs the active mode; after `configure_printer()` it runs `verify_ipp_encryption()` (IPP + IPPS `successful-ok` plus served-identity check).
 
 **Verify:**
 
 ```bash
+# Served identity must equal the live file (catches ignored-directive regressions)
+LIVE=/etc/cups/ssl/$(hostname | cut -d. -f1).crt
+sudo openssl x509 -in $LIVE -noout -fingerprint -sha256
+echo | openssl s_client -connect localhost:631 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256   # must match
 # Both modes: plain IPP must return successful-ok
 ipptool -v ipp://localhost:631/printers/Brother_DCP_130C \
   /usr/share/cups/ipptool/get-printer-attributes.test
@@ -335,7 +343,8 @@ ipptool -v ipp://localhost:631/printers/Brother_DCP_130C \
 ipptool -X -v ipps://localhost:631/printers/Brother_DCP_130C \
   /usr/share/cups/ipptool/get-printer-attributes.test
 cupsd -t
-grep -A6 'Brother IPP encryption' /etc/cups/cupsd.conf
+grep -A4 'Brother IPP encryption' /etc/cups/cupsd.conf
+ls -l /etc/cups/ssl/
 ```
 
-**Rollback:** re-run the installer with the opposite flag (`sudo ./install_printer.sh --encryption=unencrypted` or `--encryption=self-signed`). Only the marked block is replaced; then `cupsd -t` and a CUPS restart confirm.
+**Rollback:** re-run the installer with the opposite flag (`sudo ./install_printer.sh --encryption=unencrypted` or `--encryption=self-signed`). The marker block is replaced and live cert files are restored/removed as described above; then `cupsd -t` and a CUPS restart confirm.

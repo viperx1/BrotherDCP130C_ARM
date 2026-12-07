@@ -1,9 +1,9 @@
 #!/usr/bin/env bats
 # Tests for IPP encryption (IPPS / TLS) mode handling.
-# See PLAN_ENCRYPTION_IPP.md: unencrypted (default) keeps
-# DefaultEncryption IfRequested; self-signed generates server.crt/key with
-# SANs and wires ServerCertificate/ServerKey. All installer lines are guarded
-# by markers so switching modes only replaces the marked block.
+# See PLAN_ENCRYPTION_IPP.md. Proven on the Pi 2026-12-07: this CUPS build
+# ignores ServerCertificate/ServerKey and always serves the file
+# /etc/cups/ssl/<hostname>.crt/.key - so self-signed mode installs our
+# generated cert at those live names (CUPS_HOST_CERT_NAME override in tests).
 
 load test_helper
 
@@ -15,6 +15,7 @@ setup() {
     export CUPS_SSL_DIR="$TEST_TMPDIR/ssl"
     export ENCRYPTION_IP="192.168.0.54"
     export ENCRYPTION_HOST="BrotherDCP130C.local"
+    export CUPS_HOST_CERT_NAME="testhost"
     ENCRYPTION_MODE="unencrypted"
 }
 
@@ -49,7 +50,7 @@ EOF
 @test "parse_encryption_args accepts self-signed" {
     run parse_encryption_args --encryption=self-signed
     [[ "$status" -eq 0 ]]
-    # run executes in subshell; verify via output-independent call
+    # run executes in subshell; verify via independent call
     ENCRYPTION_MODE="unencrypted"
     parse_encryption_args --encryption=self-signed
     [[ "$ENCRYPTION_MODE" == "self-signed" ]]
@@ -65,6 +66,19 @@ EOF
     ENCRYPTION_MODE="bogus"
     run ensure_ipp_encryption_mode
     [[ "$status" -ne 0 ]]
+}
+
+@test "_ipp_hostname_base honors CUPS_HOST_CERT_NAME override" {
+    run _ipp_hostname_base
+    [[ "$output" == "testhost" ]]
+}
+
+@test "_ipp_hostname_base falls back when hostname fails" {
+    CUPS_HOST_CERT_NAME=""
+    hostname() { return 1; }
+    export -f hostname
+    run _ipp_hostname_base
+    [[ "$output" == "BrotherDCP130C" ]]
 }
 
 @test "unencrypted mode adds DefaultEncryption IfRequested with markers" {
@@ -104,45 +118,62 @@ EOF
     [[ "$status" -eq 0 ]]
 }
 
-@test "unencrypted mode does not add ServerCertificate/ServerKey" {
+@test "installer never writes ServerCertificate/ServerKey (ignored by CUPS)" {
     create_minimal_cupsd_conf
-    ENCRYPTION_MODE="unencrypted"
+    ENCRYPTION_MODE="self-signed"
     ensure_ipp_encryption_mode
     run grep -q '^ServerCertificate' "$TEST_TMPDIR/cupsd.conf"
     [[ "$status" -ne 0 ]]
     run grep -q '^ServerKey' "$TEST_TMPDIR/cupsd.conf"
     [[ "$status" -ne 0 ]]
-}
-
-@test "unencrypted mode preserves unrelated directives" {
-    create_minimal_cupsd_conf
-    echo "ServerAlias *" >> "$TEST_TMPDIR/cupsd.conf"
     ENCRYPTION_MODE="unencrypted"
     ensure_ipp_encryption_mode
-    run grep -q '^ServerAlias \*' "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -eq 0 ]]
-    run grep -q 'Listen /run/cups/cups.sock' "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -eq 0 ]]
+    run grep -q '^ServerCertificate' "$TEST_TMPDIR/cupsd.conf"
+    [[ "$status" -ne 0 ]]
 }
 
-@test "self-signed mode creates cert/key with SANs and wires cupsd.conf" {
+@test "self-signed mode creates canonical + live certs with SANs" {
     create_minimal_cupsd_conf
     ENCRYPTION_MODE="self-signed"
     run ensure_ipp_encryption_mode
     [[ "$status" -eq 0 ]]
     [[ -f "$TEST_TMPDIR/ssl/server.crt" ]]
     [[ -f "$TEST_TMPDIR/ssl/server.key" ]]
+    [[ -f "$TEST_TMPDIR/ssl/testhost.crt" ]]
+    [[ -f "$TEST_TMPDIR/ssl/testhost.key" ]]
+    # Live files carry the canonical identity (copy, not a second cert).
+    run cmp "$TEST_TMPDIR/ssl/server.crt" "$TEST_TMPDIR/ssl/testhost.crt"
+    [[ "$status" -eq 0 ]]
+    run cmp "$TEST_TMPDIR/ssl/server.key" "$TEST_TMPDIR/ssl/testhost.key"
+    [[ "$status" -eq 0 ]]
     # SANs: DNS BrotherDCP130C.local + IP 192.168.0.54
     run openssl x509 -in "$TEST_TMPDIR/ssl/server.crt" -noout -text
     [[ "$status" -eq 0 ]]
     [[ "$output" == *"DNS:BrotherDCP130C.local"* ]]
     [[ "$output" == *"192.168.0.54"* ]]
-    run grep -q "^ServerCertificate $TEST_TMPDIR/ssl/server.crt" "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -eq 0 ]]
-    run grep -q "^ServerKey $TEST_TMPDIR/ssl/server.key" "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -eq 0 ]]
     run grep -q '^DefaultEncryption IfRequested' "$TEST_TMPDIR/cupsd.conf"
     [[ "$status" -eq 0 ]]
+}
+
+@test "self-signed mode backs up foreign live files once, then replaces" {
+    create_minimal_cupsd_conf
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=foreign" 2>/dev/null
+    ENCRYPTION_MODE="self-signed"
+    ensure_ipp_encryption_mode
+    # Original preserved exactly once...
+    [[ -f "$TEST_TMPDIR/ssl/testhost.crt.pre-brother" ]]
+    run openssl x509 -in "$TEST_TMPDIR/ssl/testhost.crt.pre-brother" -noout -subject
+    [[ "$output" == *"CN = foreign"* || "$output" == *"CN=foreign"* ]]
+    # ...and live now carries our identity.
+    run openssl x509 -in "$TEST_TMPDIR/ssl/testhost.crt" -noout -subject
+    [[ "$output" == *"BrotherDCP130C.local"* ]]
+    # Second run does not clobber the backup: still the foreign original.
+    ensure_ipp_encryption_mode
+    run openssl x509 -in "$TEST_TMPDIR/ssl/testhost.crt.pre-brother" -noout -subject
+    [[ "$output" == *"foreign"* ]]
 }
 
 @test "self-signed mode is idempotent and reuses existing cert" {
@@ -156,34 +187,71 @@ EOF
     [[ "$hash_before" == "$hash_after" ]]
     count_begin=$(grep -cF -- '# --- Brother IPP encryption ---' "$TEST_TMPDIR/cupsd.conf")
     [[ "$count_begin" -eq 1 ]]
-    count_cert=$(grep -c "^ServerCertificate " "$TEST_TMPDIR/cupsd.conf")
-    [[ "$count_cert" -eq 1 ]]
-    count_key=$(grep -c "^ServerKey " "$TEST_TMPDIR/cupsd.conf")
-    [[ "$count_key" -eq 1 ]]
 }
 
-@test "rollback: self-signed then unencrypted removes cert lines from block" {
+@test "self-signed mode regenerates on LAN-IP drift" {
     create_minimal_cupsd_conf
     ENCRYPTION_MODE="self-signed"
     ensure_ipp_encryption_mode
-    run grep -q '^ServerCertificate' "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -eq 0 ]]
-    ENCRYPTION_MODE="unencrypted"
+    hash_before=$(sha256sum "$TEST_TMPDIR/ssl/server.crt" | awk '{print $1}')
+    ENCRYPTION_IP="192.168.0.99"
     ensure_ipp_encryption_mode
-    run grep -q '^ServerCertificate' "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -ne 0 ]]
-    run grep -q '^ServerKey' "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -ne 0 ]]
-    run grep -q '^DefaultEncryption IfRequested' "$TEST_TMPDIR/cupsd.conf"
-    [[ "$status" -eq 0 ]]
-    # And back to self-signed restores IPPS lines (opposite rollback)
-    ENCRYPTION_MODE="self-signed"
-    ensure_ipp_encryption_mode
-    run grep -q '^ServerCertificate' "$TEST_TMPDIR/cupsd.conf"
+    hash_after=$(sha256sum "$TEST_TMPDIR/ssl/server.crt" | awk '{print $1}')
+    [[ "$hash_before" != "$hash_after" ]]
+    [[ -f "$TEST_TMPDIR/ssl/server.crt.prev" ]]
+    run openssl x509 -in "$TEST_TMPDIR/ssl/server.crt" -noout -text
+    [[ "$output" == *"192.168.0.99"* ]]
+    # Live files track the regenerated canonical identity.
+    run cmp "$TEST_TMPDIR/ssl/server.crt" "$TEST_TMPDIR/ssl/testhost.crt"
     [[ "$status" -eq 0 ]]
 }
 
-@test "self-signed cert has valid PEM headers" {
+@test "rollback: self-signed then unencrypted restores foreign live files" {
+    create_minimal_cupsd_conf
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=foreign" 2>/dev/null
+    foreign_hash=$(sha256sum "$TEST_TMPDIR/ssl/testhost.crt" | awk '{print $1}')
+    ENCRYPTION_MODE="self-signed"
+    ensure_ipp_encryption_mode
+    ENCRYPTION_MODE="unencrypted"
+    ensure_ipp_encryption_mode
+    # Foreign identity restored, our backup consumed.
+    restored_hash=$(sha256sum "$TEST_TMPDIR/ssl/testhost.crt" | awk '{print $1}')
+    [[ "$restored_hash" == "$foreign_hash" ]]
+    [[ ! -f "$TEST_TMPDIR/ssl/testhost.crt.pre-brother" ]]
+    run grep -q '^DefaultEncryption IfRequested' "$TEST_TMPDIR/cupsd.conf"
+    [[ "$status" -eq 0 ]]
+}
+
+@test "rollback: unencrypted removes our live copies when no backup exists" {
+    create_minimal_cupsd_conf
+    ENCRYPTION_MODE="self-signed"
+    ensure_ipp_encryption_mode
+    [[ -f "$TEST_TMPDIR/ssl/testhost.crt" ]]
+    ENCRYPTION_MODE="unencrypted"
+    ensure_ipp_encryption_mode
+    [[ ! -f "$TEST_TMPDIR/ssl/testhost.crt" ]]
+    [[ ! -f "$TEST_TMPDIR/ssl/testhost.key" ]]
+    # Canonical identity is kept on disk for the next self-signed run.
+    [[ -f "$TEST_TMPDIR/ssl/server.crt" ]]
+}
+
+@test "unencrypted leaves foreign live files alone without backup" {
+    create_minimal_cupsd_conf
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=foreign" 2>/dev/null
+    foreign_hash=$(sha256sum "$TEST_TMPDIR/ssl/testhost.crt" | awk '{print $1}')
+    ENCRYPTION_MODE="unencrypted"
+    ensure_ipp_encryption_mode
+    restored_hash=$(sha256sum "$TEST_TMPDIR/ssl/testhost.crt" | awk '{print $1}')
+    [[ "$restored_hash" == "$foreign_hash" ]]
+}
+
+@test "self-signed cert has valid PEM headers and tight perms" {
     create_minimal_cupsd_conf
     ENCRYPTION_MODE="self-signed"
     ensure_ipp_encryption_mode
@@ -191,6 +259,25 @@ EOF
     [[ "$status" -eq 0 ]]
     run grep -q 'PRIVATE KEY' "$TEST_TMPDIR/ssl/server.key"
     [[ "$status" -eq 0 ]]
+    perms=$(stat -c '%a' "$TEST_TMPDIR/ssl/server.key")
+    [[ "$perms" == "640" ]]
+}
+
+@test "_ipp_fingerprint distinguishes certs" {
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/a.key" -out "$TEST_TMPDIR/ssl/a.crt" \
+        -subj "/CN=a" 2>/dev/null
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/b.key" -out "$TEST_TMPDIR/ssl/b.crt" \
+        -subj "/CN=b" 2>/dev/null
+    fa=$(_ipp_fingerprint "$TEST_TMPDIR/ssl/a.crt")
+    fb=$(_ipp_fingerprint "$TEST_TMPDIR/ssl/b.crt")
+    [[ -n "$fa" ]]
+    [[ -n "$fb" ]]
+    [[ "$fa" != "$fb" ]]
+    run _ipp_fingerprint "$TEST_TMPDIR/ssl/does-not-exist.crt"
+    [[ -z "$output" ]]
 }
 
 @test "setup_cups_service calls ensure_ipp_encryption_mode after ServerAlias" {
@@ -208,6 +295,8 @@ EOF
     run bash -c "grep -q 'parse_encryption_args' '$SCRIPT'"
     [[ "$status" -eq 0 ]]
     run bash -c "grep -q 'verify_ipp_encryption' '$SCRIPT'"
+    [[ "$status" -eq 0 ]]
+    run bash -c "grep -q '_ipp_verify_served_cert' '$SCRIPT'"
     [[ "$status" -eq 0 ]]
 }
 

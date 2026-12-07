@@ -272,12 +272,62 @@ grep 'ServerAlias' /etc/cups/cupsd.conf
 # Should show: ServerAlias *
 ```
 
+### Printing with zero prompts: install the printer CA once per device (recommended)
+
+The goal is **print with no issues or confirmations**: first try, every
+device, no taps. Unencrypted IPP can never deliver that — Android 13+ always
+shows a one-time "allow unencrypted" prompt for plain IPP. The way to zero
+prompts is real IPPS: run the installer with `--encryption=self-signed` and
+**install the printer's certificate once on each device**. After that, every
+print goes through on the first try with no dialogs.
+
+How it works: the installer generates `/etc/cups/ssl/server.crt` on the Pi
+(`CN=BrotherDCP130C.local`, SANs for the `.local` name **and** the LAN IP, so
+both hostname and IP clients validate cleanly) and publishes it at the live
+CUPS identity. Copy that one file to the device and trust it:
+
+```bash
+# On the Pi: the file to distribute (public certificate only — the .key stays on the Pi)
+sudo cat /etc/cups/ssl/server.crt
+# Sanity: confirm CUPS actually serves this exact identity
+LIVE=/etc/cups/ssl/$(hostname | cut -d. -f1).crt
+sudo openssl x509 -in $LIVE -noout -fingerprint -sha256
+echo | openssl s_client -connect localhost:631 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256   # must match
+```
+
+Per-device install (one time each):
+
+- **Android**: copy `server.crt` to the phone, then **Settings → Security →
+  More security settings → Install from storage / Install certificate →
+  CA certificate** (accept the "network may be monitored" warning — that is
+  Android telling you this CA can now vouch for LAN TLS, which is exactly
+  what you want on your own network). Then print — expect **zero prompts**.
+  Note: if a particular phone's print service ignores user-installed CAs,
+  that phone keeps the single allow-once tap (status quo, still working).
+- **iOS/iPadOS**: send `server.crt` (e.g. via Files/AirDrop/mail), tap it →
+  Install profile, then enable full trust at **Settings → General → About →
+  Certificate Trust Settings**. Print — zero prompts.
+- **macOS**: double-click `server.crt` → Keychain Access, set to *Always
+  Trust*. Printers & Scanners will then use IPPS cleanly.
+- **Windows**: `server.crt` → Install Certificate → Local Machine → *Trusted
+  Root Certification Authorities*. Adding the printer by IP
+  (`https://192.168.0.54:631/printers/Brother_DCP_130C`) then validates via
+  the IP SAN with no warnings.
+- **Linux**: copy to `/usr/local/share/ca-certificates/` + `update-ca-certificates`
+  (or point the client at it directly).
+
+After the CA is trusted, a packet capture of a first-time print shows a TLS
+1.3 handshake straight to `192.168.0.54:631` followed by `Validate-Job` +
+`Print-Job` — no mDNS-only stall, no dialog.
+
 ### Android: first print does nothing / asks to "Allow unencrypted" once
-Your phone discovers both `_ipp` and `_ipps` and tries encrypted IPPS first.
-This print server ships in documented-unencrypted mode (`DefaultEncryption
-IfRequested`, no CA to install), so Android holds the first job and shows a
-one-time **"Allow unencrypted?" / "Print without encryption?"** prompt instead
-of contacting port 631. Until you accept, a packet capture shows only mDNS
+
+This is what you see **without** the CA installed above: your phone
+discovers both `_ipp` and `_ipps` and tries encrypted IPPS first. With no
+trusted TLS identity it holds the first job and shows a one-time
+**"Allow unencrypted?" / "Print without encryption?"** prompt instead of
+contacting port 631. Until you accept, a packet capture shows only mDNS
 queries and zero TCP connections to the Pi — the printer looks dead even
 though CUPS is healthy (proven Dec 2026: `Validate-Job` + `Print-Job`
 succeeded immediately after the tap).
@@ -290,14 +340,14 @@ Then print again — the second attempt goes through on the first try.
 
 ```bash
 # On the Pi, confirm the mode:
-grep -A6 'Brother IPP encryption' /etc/cups/cupsd.conf
-# Should show: DefaultEncryption IfRequested (and no ServerCertificate lines)
+grep -A4 'Brother IPP encryption' /etc/cups/cupsd.conf
+# Should show: DefaultEncryption IfRequested (no ServerCertificate lines —
+# this CUPS build ignores them; the live identity is the ssl/ file itself)
 ```
 
-If your printer was installed before this fix, re-run the installer
-(`sudo ./install_printer.sh`, optionally with `--encryption=self-signed` to
-get real IPPS after a one-time CA install per phone instead of the
-allow-once prompt). After upgrading, clear the Android cache once:
+To get rid of the prompt permanently, follow the CA install above
+(`sudo ./install_printer.sh --encryption=self-signed` on the Pi first).
+After upgrading, clear the Android cache once:
 **Settings → Apps → Default Print Service → Storage → Clear Cache**.
 
 ### Android: stale/dead printers showing up
