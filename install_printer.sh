@@ -16,8 +16,13 @@ ENCRYPTION_MODE="${ENCRYPTION_MODE:-unencrypted}"
 # Optional overrides (used by tests and advanced setups):
 #   CUPSD_CONF   - path to cupsd.conf (default /etc/cups/cupsd.conf)
 #   CUPS_SSL_DIR - path to CUPS ssl dir (default /etc/cups/ssl)
-#   ENCRYPTION_IP - LAN IP to put in the self-signed cert SAN
-#                  (default: first address from `hostname -I`, fallback 192.168.0.54)
+#   ENCRYPTION_IP - LAN IPv4 to put in the self-signed cert SAN
+#                  (default: auto-detected first non-loopback IPv4 from
+#                  `hostname -I`; no static fallback - set ENCRYPTION_IP
+#                  explicitly when auto-detection is impossible)
+#   ENCRYPTION_HOST - DNS name for the cert CN/SAN
+#                  (default: "<short-hostname>.local", e.g. what
+#                  `hostname | cut -d. -f1` gives plus ".local")
 for arg in "$@"; do
     if [[ "$arg" == "--debug" ]]; then
         DEBUG=1
@@ -337,7 +342,7 @@ install_dependencies() {
 # IPP encryption mode helpers (see PLAN_ENCRYPTION_IPP.md).
 # Modes: unencrypted (default) keeps DefaultEncryption IfRequested and does
 # not manage certificates; self-signed installs a generated server.crt|key
-# (SANs: DNS BrotherDCP130C.local + LAN IP) at the hardcoded live names
+# (SANs: DNS <short-hostname>.local + LAN IP) at the CUPS-determined live names
 # <hostname>.crt/.key that this CUPS build (2.4.10+rpt, GnuTLS) actually
 # serves, so IPPS works after one CA install per client.
 # Proven on the Pi 2026-12-07: ServerCertificate/ServerKey are IGNORED here
@@ -400,16 +405,67 @@ _ipp_use_sudo() {
 }
 
 # _ipp_hostname_base: short hostname used by CUPS for its live cert files.
-# Override with CUPS_HOST_CERT_NAME (tests). Never empty.
+# Override with CUPS_HOST_CERT_NAME (tests). Fails (non-zero) when no
+# hostname source yields a value - callers must handle it. No static
+# fallback: the name always comes from the machine itself.
 _ipp_hostname_base() {
     local base="${CUPS_HOST_CERT_NAME:-}"
     if [[ -z "$base" ]]; then
         base=$(hostname 2>/dev/null | cut -d. -f1 || true)
     fi
     if [[ -z "$base" ]]; then
-        base="BrotherDCP130C"
+        base=$(uname -n 2>/dev/null | cut -d. -f1 || true)
+    fi
+    if [[ -z "$base" && -r /etc/hostname ]]; then
+        base=$(cut -d. -f1 /etc/hostname 2>/dev/null || true)
+    fi
+    base=$(printf '%s' "$base" | tr -d '[:space:]' || true)
+    if [[ -z "$base" ]]; then
+        return 1
     fi
     echo "$base"
+}
+
+# _ipp_lan_ip: first non-loopback IPv4 on this machine, or fail.
+# Tries `hostname -I`, then `ip -4 addr show scope global`. Never returns
+# a loopback address and never falls back to a static literal - when
+# detection is impossible the caller must ask for ENCRYPTION_IP explicitly.
+_ipp_lan_ip() {
+    local cand f
+    for cand in $(hostname -I 2>/dev/null || true); do
+        case "$cand" in
+            127.*|::*) continue ;;
+        esac
+        if [[ "$cand" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    if command -v ip &>/dev/null; then
+        for f in $(ip -4 -o addr show scope global 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print $2}' || true); do
+            case "$f" in
+                127.*) continue ;;
+            esac
+            if [[ "$f" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "$f"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+# _ipp_cert_host: DNS name for the cert CN/SAN. Honors ENCRYPTION_HOST when
+# set; otherwise derives "<short-hostname>.local" from the machine itself.
+# Fails when the hostname cannot be determined.
+_ipp_cert_host() {
+    if [[ -n "${ENCRYPTION_HOST:-}" ]]; then
+        echo "$ENCRYPTION_HOST"
+        return 0
+    fi
+    local base
+    base=$(_ipp_hostname_base) || return 1
+    echo "${base}.local"
 }
 
 # _ipp_fingerprint: print SHA256 fingerprint of a PEM cert (empty on failure).
@@ -475,8 +531,8 @@ _ipp_ensure_canonical_cert() {
     fi
 }
 
-# _ipp_install_live_cert: publish the canonical cert at the hardcoded live
-# names <hostname>.crt/.key that this CUPS build actually serves.
+# _ipp_install_live_cert: publish the canonical cert at the CUPS-determined
+# live names <hostname>.crt/.key that this CUPS build actually serves.
 # Backs up foreign live files once (*.pre-brother) before replacing.
 # Args: cert key live_cert live_key ssl_sudo
 _ipp_install_live_cert() {
@@ -602,16 +658,23 @@ ensure_ipp_encryption_mode() {
     ssl_dir=$(_ipp_ssl_dir)
     cert="$ssl_dir/server.crt"
     key="$ssl_dir/server.key"
-    live_base=$(_ipp_hostname_base)
+    live_base=$(_ipp_hostname_base) || {
+        log_error "Cannot determine short hostname (hostname/uname -n/ENCRYPTION_HOST all empty). Set CUPS_HOST_CERT_NAME or ENCRYPTION_HOST explicitly."
+        return 1
+    }
     live_cert="$ssl_dir/${live_base}.crt"
     live_key="$ssl_dir/${live_base}.key"
-    host="${ENCRYPTION_HOST:-BrotherDCP130C.local}"
+    host=$(_ipp_cert_host) || {
+        log_error "Cannot determine cert hostname. Set ENCRYPTION_HOST explicitly (e.g. ENCRYPTION_HOST=printer.local)."
+        return 1
+    }
     lan_ip="${ENCRYPTION_IP:-}"
     if [[ -z "$lan_ip" ]]; then
-        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+        lan_ip=$(_ipp_lan_ip || true)
     fi
     if [[ -z "$lan_ip" ]]; then
-        lan_ip="192.168.0.54"
+        log_error "Cannot auto-detect LAN IPv4 (no non-loopback address from hostname -I / ip addr). Set ENCRYPTION_IP explicitly to this Pi's LAN address."
+        return 1
     fi
 
     case "$mode" in
@@ -776,7 +839,12 @@ verify_ipp_encryption() {
             log_warn "IPPS verification failed; did you trust the CA on the client?"
         fi
         # Tripwire: confirm cupsd serves OUR live file, not a stale identity.
-        _ipp_verify_served_cert "$(_ipp_ssl_dir)/$(_ipp_hostname_base).crt" || true
+        local _trip_base
+        if _trip_base=$(_ipp_hostname_base 2>/dev/null); then
+            _ipp_verify_served_cert "$(_ipp_ssl_dir)/${_trip_base}.crt" || true
+        else
+            log_warn "Served-identity check skipped: hostname undetermined."
+        fi
     fi
 }
 
@@ -798,7 +866,7 @@ _ipp_build_cert_webroot() {
     chmod 644 "$pagedir/server.crt" 2>/dev/null || true
     echo -n "$page_url" > "$pagedir/url.txt" 2>/dev/null || true
     fp=$(_ipp_fingerprint "$live_cert" || true)
-    printer_host=$(_ipp_hostname_base)
+    printer_host=$(_ipp_hostname_base) || printer_host="$(hostname 2>/dev/null || echo printer)"
     today=$(date +%Y-%m-%d 2>/dev/null || echo "")
     cat > "$pagedir/index.html" << PAGE
 <!DOCTYPE html>
@@ -812,7 +880,7 @@ _ipp_build_cert_webroot() {
 <body>
 <h1>Certyfikat drukarki Brother DCP-130C</h1>
 <p>Zeskanowano kod QR drukarki. <b>Zainstaluj certyfikat raz</b> — potem każde drukowanie działa bez żadnych pytań i potwierdzeń.</p>
-<p><a class="btn" href="server.crt" download="BrotherDCP130C-server.crt">Zainstaluj certyfikat drukarki</a></p>
+<p><a class="btn" href="server.crt" download="printer-server.crt">Zainstaluj certyfikat drukarki</a></p>
 <h2>Android</h2>
 <ol>
 <li>Pobierz certyfikat przyciskiem powyżej.</li>
@@ -858,10 +926,11 @@ setup_cert_landing_page() {
     local unit="$unitdir/brother-printer-cert.service"
     local lan_ip="${ENCRYPTION_IP:-}"
     if [[ -z "$lan_ip" ]]; then
-        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+        lan_ip=$(_ipp_lan_ip || true)
     fi
     if [[ -z "$lan_ip" ]]; then
-        lan_ip="192.168.0.54"
+        log_warn "Cannot auto-detect LAN IPv4; landing page skipped. Set ENCRYPTION_IP explicitly to this Pi's LAN address."
+        return 1
     fi
     log_info "Setting up certificate landing page at http://$lan_ip/printercert/ ..."
     local use_sudo=""
@@ -880,8 +949,12 @@ setup_cert_landing_page() {
     fi
     # Build the page (runs as root on the Pi, so live-cert reads never fail
     # on permissions; world-readable webroot by design - cert is public).
-    local live_cert
-    live_cert="$(_ipp_ssl_dir)/$(_ipp_hostname_base).crt"
+    local live_cert live_base
+    live_base=$(_ipp_hostname_base) || {
+        log_warn "Cannot determine hostname; landing page skipped. Set CUPS_HOST_CERT_NAME or ENCRYPTION_HOST explicitly."
+        return 1
+    }
+    live_cert="$(_ipp_ssl_dir)/${live_base}.crt"
     if ! _ipp_build_cert_webroot "$webroot" "$live_cert" "$lan_ip"; then
         log_warn "Landing page build failed; skipping cert endpoint."
         return 1
@@ -2206,7 +2279,7 @@ display_info() {
     echo
     if [[ "$PRINTER_SHARED" == true ]]; then
         local ip_addr
-        ip_addr=$(hostname -I 2>/dev/null | awk '{print $1}')
+        ip_addr=$(_ipp_lan_ip 2>/dev/null || true)
         log_info "Printer sharing: ENABLED"
         log_info "Other devices on the network can discover and use this printer."
         log_info "Android: The printer will appear automatically in the Default Print Service."

@@ -282,15 +282,20 @@ prompts is real IPPS: run the installer with `--encryption=self-signed` and
 print goes through on the first try with no dialogs.
 
 **Fastest path — scan the QR sticker on the printer.** It encodes
-`http://192.168.0.54/printercert/` (if the Pi's IP ever changes, re-run the
-installer to refresh the page + QR): a Polish onboarding page with a big
+`http://<adres-IP-Pi>/printercert/` (the exact URL is auto-detected from the
+Pi's LAN address at install time and printed in the install summary; find it
+anytime with `hostname -I` on the Pi — if the Pi's IP ever changes, re-run
+the installer to refresh the page + QR): a Polish onboarding page with a big
 install button, the fingerprint to cross-check, and 3-step instructions.
 No typing IPs, no file transfers.
 
 Manual path (same result): the installer generates `/etc/cups/ssl/server.crt` on the Pi
-(`CN=BrotherDCP130C.local`, SANs for the `.local` name **and** the LAN IP, so
-both hostname and IP clients validate cleanly) and publishes it at the live
-CUPS identity. Copy that one file to the device and trust it:
+(`CN=<short-hostname>.local`, auto-derived from the Pi's own hostname, with
+SANs for the `.local` name **and** the auto-detected LAN IP, so both hostname
+and IP clients validate cleanly) and publishes it at the live CUPS identity
+(`/etc/cups/ssl/<short-hostname>.crt`, likewise derived — never hardcoded).
+Copy that one file to the device and trust it. Override either value
+explicitly with `ENCRYPTION_HOST=` / `ENCRYPTION_IP=` when needed:
 
 ```bash
 # On the Pi: the file to distribute (public certificate only — the .key stays on the Pi)
@@ -318,13 +323,13 @@ Per-device install (one time each):
   Trust*. Printers & Scanners will then use IPPS cleanly.
 - **Windows**: `server.crt` → Install Certificate → Local Machine → *Trusted
   Root Certification Authorities*. Adding the printer by IP
-  (`https://192.168.0.54:631/printers/Brother_DCP_130C`) then validates via
+  (`https://<adres-IP-Pi>:631/printers/Brother_DCP_130C`) then validates via
   the IP SAN with no warnings.
 - **Linux**: copy to `/usr/local/share/ca-certificates/` + `update-ca-certificates`
   (or point the client at it directly).
 
 After the CA is trusted, a packet capture of a first-time print shows a TLS
-1.3 handshake straight to `192.168.0.54:631` followed by `Validate-Job` +
+1.3 handshake straight to `<adres-IP-Pi>:631` followed by `Validate-Job` +
 `Print-Job` — no mDNS-only stall, no dialog.
 
 ### Android: first print does nothing / asks to "Allow unencrypted" once

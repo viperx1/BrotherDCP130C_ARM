@@ -1,0 +1,5 @@
+# Force LF line endings on checkout/commit so shell scripts and bats
+# tests source correctly on Linux even when core.autocrlf=true on Windows.
+*.sh text eol=lf
+*.bats text eol=lf
+*.bash text eol=lf

@@ -309,16 +309,16 @@ The main function also performs a **final duplicate printer cleanup** and CUPS r
 
 ### `ensure_ipp_encryption_mode()`
 
-**Background (proven 2026-12-07, see `PLAN_ENCRYPTION_IPP.md`):** Android's Default Print Service discovers both `_ipp` and `_ipps` from our Avahi advertisement and tries IPPS first. With no trusted TLS identity, the phone holds the job and shows an "Allow unencrypted?" prompt instead of opening `192.168.0.54:631`. If the user misses that prompt, a packet capture shows mDNS queries only and zero TCP connections to port 631 — the printer looks dead even though CUPS is fine.
+**Background (proven 2026-12-07, see `PLAN_ENCRYPTION_IPP.md`):** Android's Default Print Service discovers both `_ipp` and `_ipps` from our Avahi advertisement and tries IPPS first. With no trusted TLS identity, the phone holds the job and shows an "Allow unencrypted?" prompt instead of opening `<pi-lan-ip>:631`. If the user misses that prompt, a packet capture shows mDNS queries only and zero TCP connections to port 631 — the printer looks dead even though CUPS is fine.
 
-**Key platform finding (proven same night, see investigation in PR):** this CUPS build (`2.4.10+rpt`, GnuTLS) **ignores `ServerCertificate`/`ServerKey`** — in `cupsd.conf` (deprecation warning) *and* in `cups-files.conf` (silently). It always serves `/etc/cups/ssl/<hostname>.crt` + `.key` (here: `BrotherDCP130C.crt/.key`), auto-generating them on first TLS contact (`CreateSelfSignedCerts yes` default). Verified by fingerprint: after wiring both config files and restarting (fresh PIDs), `s_client` still showed the old cert; symlinking our cert to the hardcoded names flipped the served identity immediately.
+**Key platform finding (proven same night, see investigation in PR):** this CUPS build (`2.4.10+rpt`, GnuTLS) **ignores `ServerCertificate`/`ServerKey`** — in `cupsd.conf` (deprecation warning) *and* in `cups-files.conf` (silently). It always serves `/etc/cups/ssl/<hostname>.crt` + `.key` (derived from the Pi's own hostname — e.g. `<short-hostname>.crt/.key`), auto-generating them on first TLS contact (`CreateSelfSignedCerts yes` default). Verified by fingerprint: after wiring both config files and restarting (fresh PIDs), `s_client` still showed the old cert; symlinking our cert to the CUPS-determined names flipped the served identity immediately.
 
 **Two modes** (select with `./install_printer.sh --encryption=<mode>`, default `unencrypted`):
 
 | Mode | Pi effect | Client experience |
 |------|-----------|-------------------|
 | `unencrypted` (default) | Ensures `DefaultEncryption IfRequested` in `cupsd.conf`. Manages no certificates. | One "allow unencrypted" tap per phone (see README), then printing works. Never zero-prompt. |
-| `self-signed` | Generates `/etc/cups/ssl/server.crt|key` (RSA 2048, 825 days, `CN=BrotherDCP130C.local`, SANs `DNS:BrotherDCP130C.local,IP:<lan-ip>`, `CA:TRUE`), then **installs copies at the hardcoded live names** `BrotherDCP130C.crt/.key` (the files CUPS actually serves). Pre-existing live files are backed up once to `*.pre-brother`. No `ServerCertificate` lines are written anywhere (they are ignored and only emit warnings). | After the CA is installed once per device: **zero prompts, first try** — `.local`/hostname clients validate via DNS SAN, IP-based clients (Windows by IP) via IP SAN. |
+| `self-signed` | Generates `/etc/cups/ssl/server.crt|key` (RSA 2048, 825 days, `CN=<short-hostname>.local` auto-derived, SANs `DNS:<short-hostname>.local,IP:<lan-ip>` both auto-detected, `CA:TRUE`), then **installs copies at the CUPS-determined live names** `<short-hostname>.crt/.key` (the files CUPS actually serves). Pre-existing live files are backed up once to `*.pre-brother`. No `ServerCertificate` lines are written anywhere (they are ignored and only emit warnings). | After the CA is installed once per device: **zero prompts, first try** — `.local`/hostname clients validate via DNS SAN, IP-based clients (Windows by IP) via IP SAN. |
 
 **Implementation notes:**
 
@@ -326,6 +326,7 @@ The main function also performs a **final duplicate printer cleanup** and CUPS r
 - Self-signed mode also handles **LAN-IP drift** (regenerates when the cert's IP SAN no longer matches, keeping a `.prev` copy) and **warns when expiry is < 90 days** (rotate: delete `server.crt/key` and re-run).
 - After every live restart the installer runs a **served-identity check**: it compares the fingerprint served on `localhost:631` (`s_client`) with the live file. A mismatch fails loudly instead of silently serving a stale identity — the tripwire for this whole class of bug.
 - Overrides for testing/advanced setups: `CUPSD_CONF`, `CUPS_SSL_DIR`, `ENCRYPTION_IP`, `ENCRYPTION_HOST`, `CUPS_HOST_CERT_NAME` environment variables.
+- No hardcoded network identity: the LAN IPv4 is auto-detected (`_ipp_lan_ip()`: first non-loopback IPv4 from `hostname -I`, then `ip -4 addr show scope global`) and the DNS name is derived (`_ipp_cert_host()`: `ENCRYPTION_HOST` or `<short-hostname>.local`); both fail loudly with an `ENCRYPTION_IP=`/`ENCRYPTION_HOST=` hint instead of falling back to a static literal.
 - `main()` validates the flag via `parse_encryption_args()` and logs the active mode; after `configure_printer()` it runs `verify_ipp_encryption()` (IPP + IPPS `successful-ok` plus served-identity check).
 
 **Verify:**
