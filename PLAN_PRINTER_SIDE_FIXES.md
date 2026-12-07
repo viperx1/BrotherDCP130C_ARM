@@ -50,6 +50,13 @@ All below were observed tonight on `BrotherDCP130C (192.168.0.54)`, all fixable 
 
 - `error_log.4.gz` Dec 4 04:04:29: `File /usr/lib/cups/filter/brlpdwrapperdcp130c not available` during queue delete+create window. Tonight's reinstall-in-place (stable-UUID) avoids it, but first-time install still has a window.
 - Fix: already mostly fixed by in-place update; add post-install `test -x /usr/lib/cups/filter/brlpdwrapperdcp130c && cupsd -t` gate before `CUPS-Accept-Jobs`.
+- CONFIRMED 2026-12-08: `ensure_filter_ready()` gates both `configure_printer()`
+  queue-open paths (main `lpadmin -P` + `lpinfo -m` driver path) immediately
+  before `cupsenable`/`cupsaccept`: filter must exist AND be executable, then
+  `cupsd -t`; either failure returns 1 and the queue never opens. Live: gate
+  passes (`-rwxr-xr-x` filter, `cupsd -t` OK), queue idle and undisturbed.
+  Tests: `tests/test_filter_gate.bats` 8/8 (missing/non-executable filter and
+  `cupsd -t` failure all refuse `cupsaccept`).
 
 ## 7. `printer-uuid` rotation / Android phantom duplicates (already fixed, needs one doc line)
 
