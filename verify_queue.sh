@@ -10,6 +10,13 @@
 #
 # Does NOT install, reconfigure, or restart anything.
 # Safe to run on the Pi. Run: ./verify_queue.sh [-p PRINTER] [--yes]
+#
+# Recovery note (ErrorPolicy retry-job is intentional): if a job stalls on
+# "Sending data to printer", check paper/jam first and WAIT - retry-job keeps
+# it queued through paper-out and it completes alone (proven 2026-12-07).
+# Only `cancel -a <printer>` a job wedged with no printer-side cause, then
+# `sudo cupsenable <printer>` to re-enable the queue. See README
+# "Print job stuck in queue".
 ########################################################################
 
 set -e
