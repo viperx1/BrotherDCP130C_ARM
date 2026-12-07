@@ -61,3 +61,23 @@ PPD already advertises both paths (`ColorModel RGB/Gray` + `BRMonoColor BrColor/
 ## 6. Evidence to keep in PR
 
 - `error_log` before/after snippets for same B&W file, `lpstat -W completed`, photo/scan of B&W output.
+
+## 7. Confirmation 2026-12-07 CET (Jobs 73/74/75/76, Pi `main@3f2fded`)
+
+Implemented as `ensure_color_renderer()` + `main()` hook (`lpadmin -p Brother_DCP_130C -o pdftops-renderer=gs`,
+auto-detect gs->mupdf, `COLOR_RENDERER=` override, `poppler` aliased to `pdftops`). Same
+`/tmp/color_test.pdf` held constant (3 rects `1 0 0 / 0 1 0 / 0 0 1` + 4 rects `0 / 0.25 / 0.5 / 0.75 gray`).
+
+- Job 73 (B&W `print-color-mode=monochrome`, queue default gs): completed in 42s, zero Poppler warnings.
+- Job 74 (same file, explicit `-o pdftops-renderer=poppler`): `Invalid value for "pdftops-renderer": "poppler"` +
+  `Grayscale/monochrome ... Poppler is not able to convert` reproduced; valid set is `gs|pdftops|mupdf|hybrid`.
+  Job then stalled on a real paper jam and was canceled (timing voided by jam, warning causality still valid).
+- Job 75 (color `print-color-mode=color`, gs): completed 23:15:36 after jam cleared, zero warnings.
+- Job 76 (same color file, plain `lp`, gs): completed in 55s, zero warnings, queue idle. Printer
+  power-cycled to flush canceled-74 buffer; device re-enumerated `dev 4 -> dev 6`, CUPS tracked fine.
+- Visual scan of Job 76 page (`scanimage -d brother2:bus1;dev1 --mode '24bit Color' --resolution 150`,
+  `1232x1736`, blank paper `~251,254,251`): red `(247,113,134)`, green `(137,185,106)`,
+  blue `(74,141,183)` all dominant-correct; ramp lum `109 -> 126 -> 165 -> 232` with spreads `8/5/15/6`
+  (neutral, distinct steps). Verdict: PASS. Cosmetic only: faint speckled ghost right of blue/gray bars
+  (not in PDF, ink mist / post-jam offset) + normal pass banding. Scans kept as `visual_check.pnm`,
+  `bars_crop.png`, `ramp_crop.png`.
