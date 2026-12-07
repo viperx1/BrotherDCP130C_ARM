@@ -1555,6 +1555,8 @@ case "$5" in\
 esac\
 # --- End grayscale patch ---' "$brother_filter"
         fi
+        # Speed: skip 11s qemu brcupsconfpt1 on repeated options (cached).
+        ensure_brcups_cache "$brother_filter" || true
     fi
 
     # Restart CUPS to pick up new filters
@@ -1741,6 +1743,9 @@ SHIM
     else
         log_warn "Brother filter not found; persistent shim will be installed on next run after drivers."
     fi
+    # Speed: ensure the 11s-qemu cache exists on the real filter too
+    # (covers upgrades where .real predates the cache patch).
+    ensure_brcups_cache || true
 
     # 4. Logrotate so the persistent log never fills the Pi's SD card
     if [[ -d /etc/logrotate.d ]]; then
@@ -2379,6 +2384,94 @@ PPEOF
 # accepted as an alias for pdftops) - used by tests and as an explicit
 # override/rollback knob; when unset, auto-detect prefers
 # gs, then mupdf (mutool), else warns and leaves Poppler in place.
+# ensure_brcups_cache: skip the 11s qemu brcupsconfpt1 call on repeated jobs.
+# Proven 2026-12-08 (see PLAN_SPEED_OPTIMIZATION.md §1/§3.1): the i386
+# brcupsconfpt1 takes 10.4-11.0s under qemu-user-static on Pi 2B for every
+# job, even when CUPSOPTION is identical to the previous job (the common
+# phone-reprint case). The RCFILE it writes persists, so re-running with
+# identical options is pure overhead. This patch wraps the brcupsconfpt1
+# block in brlpdwrapperdcp130c.real with a cache check:
+# /var/cache/brother_dcp130c_last_opts holds the last CUPSOPTION; on hit
+# the 11s binary is skipped entirely. On miss (or first run) the binary
+# runs and the cache is updated. Idempotent (marker-guarded), check-only
+# when already patched. Accepts explicit filter path (tests); defaults to
+# both known filter locations. Rollback: delete the marker block or restore
+# ${filter}.bak-brcups-cache.
+ensure_brcups_cache() {
+    local filter_real="${1:-}"
+    local candidates=()
+    if [[ -n "$filter_real" ]]; then
+        candidates=("$filter_real")
+    else
+        candidates=(/usr/lib/cups/filter/brlpdwrapperdcp130c.real /usr/libexec/cups/filter/brlpdwrapperdcp130c.real)
+    fi
+    local f
+    for f in "${candidates[@]}"; do
+        if [[ ! -f "$f" ]]; then
+            continue
+        fi
+        if grep -q 'BRCUPS cache' "$f" 2>/dev/null; then
+            log_info "BRCUPS cache already installed in $f."
+            continue
+        fi
+        if ! grep -q 'brcupsconfpt1' "$f" 2>/dev/null; then
+            log_warn "No brcupsconfpt1 block in $f; skipping cache patch."
+            continue
+        fi
+        local use_sudo=""
+        if [[ "$f" == /usr/* || "$f" == /etc/* ]] && [[ $EUID -ne 0 ]]; then
+            use_sudo="sudo"
+        fi
+        $use_sudo cp -n "$f" "${f}.bak-brcups-cache" 2>/dev/null || true
+        local tmp
+        tmp=$(mktemp)
+        # Python for exact block replacement (avoids sed quoting hell).
+        FILTER_REAL="$f" python3 - "$f" "$tmp" << 'PYEOF'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src) as fh:
+    content = fh.read()
+old = '''if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
+  if [ $DEBUG = 0 ]; then
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
+  else
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
+  fi
+fi'''
+new = '''# --- BRCUPS cache (speed): skip 11s qemu when options unchanged ---
+_BRCUPS_CACHE="/var/cache/brother_dcp130c_last_opts"
+_BRCUPS_HIT=0
+if [ -f "$_BRCUPS_CACHE" ] && [ -f "/usr/local/Brother/Printer/dcp130c/inf/brdcp130crc" ]; then
+  if [ "$(cat "$_BRCUPS_CACHE" 2>/dev/null)" = "$CUPSOPTION" ]; then
+    _BRCUPS_HIT=1
+  fi
+fi
+if [ "$_BRCUPS_HIT" = "0" ]; then
+if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
+  if [ $DEBUG = 0 ]; then
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
+  else
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
+  fi
+fi
+  printf '%s' "$CUPSOPTION" > "$_BRCUPS_CACHE" 2>/dev/null || true
+fi
+# --- End BRCUPS cache ---'''
+assert old in content, "brcupsconfpt1 block not found"
+content = content.replace(old, new, 1)
+with open(dst, "w") as out:
+    out.write(content)
+PYEOF
+        if [[ -n "$use_sudo" ]]; then
+            $use_sudo cp "$tmp" "$f" 2>/dev/null || cp "$tmp" "$f"
+        else
+            cp "$tmp" "$f"
+        fi
+        rm -f "$tmp"
+        log_info "Installed BRCUPS cache in $f (skips 11s qemu on repeated options)."
+    done
+}
+
 ensure_color_renderer() {
     local printer="${PRINTER_NAME:-Brother_DCP_130C}"
     local want="${COLOR_RENDERER:-}"

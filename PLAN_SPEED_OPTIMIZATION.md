@@ -1,0 +1,83 @@
+# PLAN: Print speed optimization (DCP-130C on Pi 2B)
+
+Date: 2026-12-08. Goal: cut wall-clock per print with zero output regression.
+
+## 1. Measured pipeline (offline, Pi live, same `color_test.pdf` 3152B + `job1.txt` 84B)
+
+```
+stage                          time      bytes out   notes
+texttopdf (txt only)           0.05s     1.4KB
+pdftopdf                       0.07s     1.5–3.4KB
+pdftops gs (color)             1.85–1.89s 167–170KB PS
+pdftops poppler (color)        0.26s     15KB PS  (7x faster, NO gray PS)
+brcupsconfpt1 (qemu i386)      10.9–11.0s RCFILE only (FIXED cost every job!)
+psconvertij2 (2nd gs, 600dpi)  2.4–3.0s  89MB PPM (4860x6360 ppmraw, full page always)
+brdcp130cfilter (qemu i386)    color600 25.4s → 1.9MB raster
+                               color300 17.7s → 518–907KB (see §2)
+                               color150 7.0s  → 136–227KB
+                               mono600 14.8s  → 734KB
+                               txt600  15.0s  → 49KB (white still scanned!)
+usb backend (12Mbit FS)        ~0.05s txt / ~2s color600 (1MB/s eff.)
+printer mechanics              ~5–10s (BiDir ON)
+TOTAL live (filter START→END)  txt 28s / color600 40–52s  (matches offline sum)
+```
+
+90% of time = two qemu i386 binaries. 89MB PPM intermediate always full-page.
+
+## 2. Resolution mapping (proven 2026-12-08)
+
+`ensure_valid_resolution()` renamed PPD choices to numeric dpi to silence
+CUPS `Bad resolution`, but `brcupsconfpt1` only understands the stock
+`RResolution` names. Result: RCFILE stuck at `Resolution=600/RResolution=Normal`
+even with `-o Resolution=300dpi` (proven: job 79 passed `Resolution=300dpi`,
+RCFILE stayed 600). Resolution selection is currently DEAD.
+
+Correct pairs (brute-forced live, no-ERROR = valid):
+- 150dpi ↔ Draft (227KB, 7s, no ERROR)
+- 300dpi ↔ Fast (907KB, 17.7s, no ERROR)
+- 600dpi ↔ Normal (1.9MB, 25.4s, no ERROR)
+- 600x600/Fine, 600x1200/Photo, 1200/Highest: hang (>30s) with 600 PPM —
+  expect different PPM geometry `psconvertij2` never generates. Treat as
+  unsupported; hide or map to Normal until proven.
+
+Wrong pairs emit `ERROR: Reading pixels failed` but still produce output
+(truncated/dithered — do NOT ship mismatched pairs).
+
+## 3. Opportunities (ordered by win / risk)
+
+1. **Cache/skip `brcupsconfpt1` (11s, zero-risk).** Same options → same RCFILE.
+   Hash `CUPSOPTION` + PPD mtime; skip qemu call on hit. Saves 11s every
+   repeated job (the common phone-reprint case).
+2. **Native `brcupsconfpt1` replacement (<0.1s, low-risk).** Tiny INI writer:
+   parse `media/PageSize/Resolution/BRMonoColor/ColorModel/print-color-mode`
+   + passthrough, write `brdcp130crc`. Eliminates qemu for ALL jobs.
+3. **Conditional renderer (1.6s color, low-risk).** `poppler` 0.26s vs `gs`
+   1.89s, but poppler can't do gray PS. Queue default stays `gs` for safety;
+   per-job: mono→gs, color→poppler. Needs `pdftops-renderer` override hook.
+4. **Restore resolution control + 300dpi Fast default for text (8s + 73% USB,
+   medium-risk).** Map numeric→RResolution in wrapper, expose Draft/Fast/
+   Normal only. 300dpi halves each dimension (23MB PPM, 518–907KB raster).
+   Validate with real prints: text at 300dpi must be visually identical.
+5. **Native `brdcp130cfilter` rewrite (15–25s, high-risk/high-reward).**
+   PPM→Brother ESC/P RLE. Requires format RE + bit-exact validation vs qemu
+   output at all 3 resolutions × mono/color. Biggest win, do last.
+6. **USB (hardware cap).** `lsusb -t` shows `12M` Full-Speed (dwc_otg).
+   1.9MB→~2s. Only smaller rasters help; no software fix for 12M PHY.
+   `BiDir ON` already set; keep.
+
+## 4. Instrumentation
+
+- `measure_speed.sh` (new): offline per-stage `date +%s.%N` timing + byte
+  counts, no paper, no CUPS restart. Matrix: `{txt,colorPDF} × {gs,poppler}
+  × {150,300,600}` where valid.
+- Live: existing `/var/log/brother_dcp130c_prints.log` START/END +
+  `page_log` + `lpstat -W completed` (already proven for jobs 77/78).
+- Data transfers: every stage output `stat -c%s` logged; USB bytes =
+  final raster size (`od` header confirms ESC/P).
+
+## 5. Acceptance
+
+- Same input → byte-comparable output (except timestamps) at 600/Normal
+  before/after each fix; real print eyeball for 300/Fast + mono.
+- `./verify_queue.sh --yes` still PASS (sequential IDs, both visible).
+- Full `bats` sweep green.
