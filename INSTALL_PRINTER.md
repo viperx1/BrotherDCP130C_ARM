@@ -21,6 +21,7 @@ This document explains in detail what `install_printer.sh` does at every stage. 
 13. [Test Print](#13-test-print)
 14. [Cleanup](#14-cleanup)
 15. [Display Summary](#15-display-summary)
+16. [IPP Encryption Mode](#16-ipp-encryption-mode)
 
 ---
 
@@ -138,6 +139,8 @@ The function modifies `/etc/cups/cupsd.conf`:
 | Add `Allow @LOCAL` to `<Location />` and `<Location /printers>` | Allow LAN clients to access the printer |
 
 Then installs and enables **Avahi daemon** for mDNS/Bonjour printer discovery, and restarts CUPS to apply changes.
+
+**IPP encryption:** after the `ServerAlias` block the script calls `ensure_ipp_encryption_mode()` (see [16. IPP Encryption Mode](#16-ipp-encryption-mode)). The mode is selected with `--encryption=unencrypted` (default) or `--encryption=self-signed`. Even for local-only installs the function runs once at the end of `setup_cups_service()` so `DefaultEncryption IfRequested` is always present.
 
 ---
 
@@ -299,3 +302,40 @@ Shows a summary of the completed installation:
 - Reminder about lpadmin group re-login
 
 The main function also performs a **final duplicate printer cleanup** and CUPS restart before displaying the summary.
+
+---
+
+## 16. IPP Encryption Mode
+
+### `ensure_ipp_encryption_mode()`
+
+**Background (proven 2026-12-07, see `PLAN_ENCRYPTION_IPP.md`):** Android's Default Print Service discovers both `_ipp` and `_ipps` from our Avahi advertisement and tries IPPS first. With no `ServerCertificate` configured, the TLS handshake cannot be trusted, so the phone holds the job and shows an "Allow unencrypted?" prompt instead of opening `192.168.0.54:631`. If the user misses that prompt, a packet capture shows mDNS queries only and zero TCP connections to port 631 — the printer looks dead even though CUPS is fine.
+
+**Two modes** (select with `./install_printer.sh --encryption=<mode>`, default `unencrypted`):
+
+| Mode | `cupsd.conf` effect | Client experience |
+|------|---------------------|-------------------|
+| `unencrypted` (default, recommended for trusted LAN) | Ensures `DefaultEncryption IfRequested` is present. No certificates. The `_ipps` TXT `TLS=1.2` advertisement is cosmetic without a `ServerCertificate`, so clients fall back to plain IPP. | One "allow unencrypted" tap per phone (see README troubleshooting), then first-try printing. |
+| `self-signed` | Generates `/etc/cups/ssl/server.crt|key` (RSA 2048, 825 days, `CN=BrotherDCP130C.local`, SANs `DNS:BrotherDCP130C.local,IP:<lan-ip>`), sets `chmod 640` / `chgrp lp`, and writes `ServerCertificate` + `ServerKey` into `cupsd.conf`. | Zero per-print prompts after the CA is installed once per client (Android/iOS "install CA" steps in README). |
+
+**Implementation notes:**
+
+- All lines added by the installer are guarded by `# --- Brother IPP encryption ---` / `# --- End Brother IPP encryption ---` markers. Re-running with the opposite `--encryption` flag replaces only the marked block (rollback-safe); unrelated directives such as `ServerAlias *` are left untouched.
+- The function is called from `setup_cups_service()` right after the `ServerAlias` block (and once more at the end for local-only installs), so the sharing-config CUPS restart picks the change up. It runs `cupsd -t` to validate syntax and restarts CUPS when it touches the live `/etc/cups/cupsd.conf`.
+- Overrides for testing/advanced setups: `CUPSD_CONF`, `CUPS_SSL_DIR`, `ENCRYPTION_IP`, `ENCRYPTION_HOST` environment variables.
+- `main()` validates the flag via `parse_encryption_args()` and logs the active mode; after `configure_printer()` it runs `verify_ipp_encryption()`.
+
+**Verify:**
+
+```bash
+# Both modes: plain IPP must return successful-ok
+ipptool -v ipp://localhost:631/printers/Brother_DCP_130C \
+  /usr/share/cups/ipptool/get-printer-attributes.test
+# Self-signed mode only: IPPS with trust must also return successful-ok
+ipptool -X -v ipps://localhost:631/printers/Brother_DCP_130C \
+  /usr/share/cups/ipptool/get-printer-attributes.test
+cupsd -t
+grep -A6 'Brother IPP encryption' /etc/cups/cupsd.conf
+```
+
+**Rollback:** re-run the installer with the opposite flag (`sudo ./install_printer.sh --encryption=unencrypted` or `--encryption=self-signed`). Only the marked block is replaced; then `cupsd -t` and a CUPS restart confirm.

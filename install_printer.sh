@@ -9,11 +9,38 @@ set -e  # Exit on error
 
 # Enable debug mode via --debug flag or DEBUG=1 environment variable
 DEBUG="${DEBUG:-0}"
+# IPP encryption mode: unencrypted (default, preserves current behavior) or
+# self-signed (generate server.crt/key and enable IPPS). See
+# PLAN_ENCRYPTION_IPP.md. Overridable via --encryption=<mode> flag.
+ENCRYPTION_MODE="${ENCRYPTION_MODE:-unencrypted}"
+# Optional overrides (used by tests and advanced setups):
+#   CUPSD_CONF   - path to cupsd.conf (default /etc/cups/cupsd.conf)
+#   CUPS_SSL_DIR - path to CUPS ssl dir (default /etc/cups/ssl)
+#   ENCRYPTION_IP - LAN IP to put in the self-signed cert SAN
+#                  (default: first address from `hostname -I`, fallback 192.168.0.54)
 for arg in "$@"; do
     if [[ "$arg" == "--debug" ]]; then
         DEBUG=1
     fi
+    case "$arg" in
+        --encryption=unencrypted|--encryption=self-signed)
+            ENCRYPTION_MODE="${arg#--encryption=}"
+            ;;
+    esac
 done
+# Handle space-separated form: --encryption <mode>
+_prev=""
+for arg in "$@"; do
+    if [[ "$_prev" == "--encryption" ]]; then
+        case "$arg" in
+            unencrypted|self-signed)
+                ENCRYPTION_MODE="$arg"
+                ;;
+        esac
+    fi
+    _prev="$arg"
+done
+unset _prev
 
 # Colors for output
 RED='\033[0;31m'
@@ -307,6 +334,280 @@ install_dependencies() {
     log_info "Dependencies installed successfully."
 }
 
+# IPP encryption mode helpers (see PLAN_ENCRYPTION_IPP.md).
+# Modes: unencrypted (default) keeps DefaultEncryption IfRequested and does
+# not require certs; self-signed generates /etc/cups/ssl/server.crt|key and
+# wires ServerCertificate/ServerKey so IPPS works after one CA install.
+# All lines added by the installer are guarded by markers so re-running with
+# the opposite --encryption flag only replaces the marked block (rollback).
+IPP_MARK_BEGIN="# --- Brother IPP encryption ---"
+IPP_MARK_END="# --- End Brother IPP encryption ---"
+
+# parse_encryption_args: validate --encryption flag values.
+# Usage: parse_encryption_args "$@" (or single mode string).
+# Sets ENCRYPTION_MODE on success, returns 1 on invalid input.
+parse_encryption_args() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            --encryption=unencrypted|unencrypted)
+                ENCRYPTION_MODE="unencrypted"
+                ;;
+            --encryption=self-signed|self-signed)
+                ENCRYPTION_MODE="self-signed"
+                ;;
+            --encryption=*)
+                log_error "Invalid --encryption mode: '${a#--encryption=}'. Use unencrypted or self-signed."
+                return 1
+                ;;
+            --encryption)
+                # Space-separated form handled by top-level loop; bare flag
+                # here means the value follows - accept silently.
+                ;;
+            --debug|--help|-h)
+                ;;
+        esac
+    done
+    if [[ "$ENCRYPTION_MODE" != "unencrypted" && "$ENCRYPTION_MODE" != "self-signed" ]]; then
+        log_error "Invalid ENCRYPTION_MODE='$ENCRYPTION_MODE'. Use unencrypted or self-signed."
+        return 1
+    fi
+    return 0
+}
+
+# _ipp_conf_path: echo effective cupsd.conf (test override via CUPSD_CONF).
+_ipp_conf_path() {
+    echo "${CUPSD_CONF:-/etc/cups/cupsd.conf}"
+}
+
+# _ipp_ssl_dir: echo effective CUPS ssl dir (test override via CUPS_SSL_DIR).
+_ipp_ssl_dir() {
+    echo "${CUPS_SSL_DIR:-/etc/cups/ssl}"
+}
+
+# _ipp_use_sudo: return 0 when path needs sudo (system path under /etc/).
+_ipp_use_sudo() {
+    case "$1" in
+        /etc/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ensure_ipp_encryption_mode: idempotent IPP/IPPS configuration.
+# Reads ENCRYPTION_MODE (unencrypted|self-signed). Uses CUPSD_CONF,
+# CUPS_SSL_DIR, ENCRYPTION_IP, ENCRYPTION_HOST overrides when set (tests).
+ensure_ipp_encryption_mode() {
+    local mode="${ENCRYPTION_MODE:-unencrypted}"
+    local conf ssl_dir cert key host lan_ip
+    conf=$(_ipp_conf_path)
+    ssl_dir=$(_ipp_ssl_dir)
+    cert="$ssl_dir/server.crt"
+    key="$ssl_dir/server.key"
+    host="${ENCRYPTION_HOST:-BrotherDCP130C.local}"
+    lan_ip="${ENCRYPTION_IP:-}"
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip="192.168.0.54"
+    fi
+
+    case "$mode" in
+        unencrypted|self-signed) ;;
+        *)
+            log_error "Invalid ENCRYPTION_MODE='$mode'. Use unencrypted or self-signed."
+            return 1
+            ;;
+    esac
+
+    local use_sudo=""
+    if _ipp_use_sudo "$conf"; then
+        use_sudo="sudo"
+    fi
+
+    if [[ ! -f "$conf" ]]; then
+        log_warn "cupsd.conf not found at $conf; creating minimal config for IPP encryption."
+        if [[ -n "$use_sudo" ]]; then
+            echo "# CUPS scheduler configuration (created by Brother installer)" | $use_sudo tee "$conf" > /dev/null
+        else
+            echo "# CUPS scheduler configuration (created by Brother installer)" > "$conf"
+        fi
+    fi
+
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cp -n "$conf" "${conf}.bak-ipp" 2>/dev/null || true
+    else
+        [[ -f "${conf}.bak-ipp" ]] || cp -n "$conf" "${conf}.bak-ipp" 2>/dev/null || true
+    fi
+
+    if [[ "$mode" == "self-signed" ]]; then
+        log_info "Setting up self-signed IPPS certificate (mode: self-signed)..."
+        local ssl_sudo=""
+        if _ipp_use_sudo "$ssl_dir"; then
+            ssl_sudo="sudo"
+        fi
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo mkdir -p "$ssl_dir" 2>/dev/null || true
+        else
+            mkdir -p "$ssl_dir" 2>/dev/null || true
+        fi
+        if [[ ! -f "$cert" || ! -f "$key" ]]; then
+            if ! command -v openssl &>/dev/null; then
+                log_error "openssl not found; cannot generate self-signed certificate."
+                return 1
+            fi
+            log_info "Generating self-signed cert for $host ($lan_ip)..."
+            if [[ -n "$ssl_sudo" ]]; then
+                $ssl_sudo openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+                    -keyout "$key" -out "$cert" \
+                    -subj "/CN=$host" \
+                    -addext "subjectAltName=DNS:$host,IP:$lan_ip" 2>/dev/null
+                $ssl_sudo chmod 640 "$key" "$cert" 2>/dev/null || true
+                $ssl_sudo chgrp lp "$key" "$cert" 2>/dev/null || true
+            else
+                openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+                    -keyout "$key" -out "$cert" \
+                    -subj "/CN=$host" \
+                    -addext "subjectAltName=DNS:$host,IP:$lan_ip" 2>/dev/null
+                chmod 640 "$key" "$cert" 2>/dev/null || true
+            fi
+            log_info "Self-signed certificate created: $cert"
+        else
+            log_info "Reusing existing IPPS certificate: $cert"
+        fi
+        # Ensure correct permissions on existing certs (system paths only).
+        if [[ -n "$ssl_sudo" ]]; then
+            $ssl_sudo chmod 640 "$key" "$cert" 2>/dev/null || true
+            $ssl_sudo chgrp lp "$key" "$cert" 2>/dev/null || true
+        fi
+        _ipp_write_block "$conf" "$mode" "$cert" "$key" "$use_sudo"
+        log_info "IPPS enabled: clients that trust the CA get zero prompts; others fall back to IPP."
+    else
+        log_info "Using documented-unencrypted IPP mode (DefaultEncryption IfRequested)."
+        log_debug "_ipps TXT TLS=1.2 advertisement is cosmetic without ServerCertificate; clients fall back to plain IPP (see PLAN_ENCRYPTION_IPP.md)."
+        _ipp_write_block "$conf" "$mode" "$cert" "$key" "$use_sudo"
+        log_info "IPP encryption mode: unencrypted (allow unencrypted once per phone, see README)."
+    fi
+
+    # Validate + reload when touching the live system config.
+    if [[ -n "$use_sudo" ]]; then
+        if command -v cupsd &>/dev/null; then
+            if $use_sudo cupsd -t 2>/dev/null; then
+                log_info "cupsd -t: configuration syntax OK."
+            else
+                log_warn "cupsd -t reported a problem; check $conf."
+            fi
+        fi
+        if command -v systemctl &>/dev/null; then
+            $use_sudo systemctl restart cups 2>/dev/null || log_warn "Could not restart CUPS; run: sudo systemctl restart cups"
+            sleep 1
+        fi
+    fi
+}
+
+# _ipp_write_block: replace or append the marked encryption block.
+# Args: conf mode cert key use_sudo
+_ipp_write_block() {
+    local conf="$1" mode="$2" cert="$3" key="$4" use_sudo="$5"
+    local tmp block_tmp
+    tmp=$(mktemp)
+    block_tmp=$(mktemp)
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cat "$conf" > "$tmp" 2>/dev/null || cat "$conf" > "$tmp" || true
+    else
+        cat "$conf" > "$tmp" || true
+    fi
+    {
+        echo "$IPP_MARK_BEGIN"
+        echo "DefaultEncryption IfRequested"
+        if [[ "$mode" == "self-signed" ]]; then
+            echo "ServerCertificate $cert"
+            echo "ServerKey $key"
+        else
+            echo "# NOTE: _ipps TXT TLS=1.2 advertisement is cosmetic without"
+            echo "# ServerCertificate; clients fall back to plain IPP (see PLAN_ENCRYPTION_IPP.md)."
+        fi
+        echo "$IPP_MARK_END"
+    } > "$block_tmp"
+
+    if grep -qF "$IPP_MARK_BEGIN" "$tmp"; then
+        # Replace existing marked block (rollback-safe: only our lines).
+        awk -v begin="$IPP_MARK_BEGIN" -v end="$IPP_MARK_END" -v block="$block_tmp" '
+            $0 == begin { inblock=1; while ((getline line < block) > 0) print line; next }
+            $0 == end { inblock=0; next }
+            !inblock { print }
+        ' "$tmp" > "${tmp}.new" && mv "${tmp}.new" "$tmp"
+    else
+        # Normalize any pre-existing DefaultEncryption outside our block so
+        # the effective value is IfRequested, then append our marked block.
+        if grep -q '^DefaultEncryption' "$tmp"; then
+            sed -i 's/^DefaultEncryption .*/DefaultEncryption IfRequested/' "$tmp"
+        fi
+        # In self-signed mode, normalize pre-existing cert paths outside the
+        # block as well so CUPS uses the right files even if it reads the
+        # first occurrence.
+        if [[ "$mode" == "self-signed" ]]; then
+            if grep -q '^ServerCertificate' "$tmp"; then
+                sed -i "s|^ServerCertificate .*|ServerCertificate $cert|" "$tmp"
+            fi
+            if grep -q '^ServerKey' "$tmp"; then
+                sed -i "s|^ServerKey .*|ServerKey $key|" "$tmp"
+            fi
+        else
+            # Unencrypted mode: drop cert directives WE may have left outside
+            # the block? No - only drop lines inside a stale layout is unsafe.
+            # Instead leave outside cert lines alone (admin-owned) but ensure
+            # our block carries no cert lines, so re-running with
+            # --encryption=unencrypted is an effective rollback to plain IPP
+            # when our block is last (CUPS uses last occurrence).
+            :
+        fi
+        cat "$block_tmp" >> "$tmp"
+        # $tmp without trailing newline handling: ensure file ends with newline
+        tail -c1 "$tmp" | read -r _ || echo "" >> "$tmp"
+    fi
+
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cp "$tmp" "$conf"
+    else
+        cp "$tmp" "$conf"
+    fi
+    rm -f "$tmp" "$block_tmp" "${tmp}.new"
+}
+
+# verify_ipp_encryption: check IPP (and IPPS in self-signed mode) responds.
+# Uses ipptool when available; never fails the install on missing ipptool.
+verify_ipp_encryption() {
+    local mode="${ENCRYPTION_MODE:-unencrypted}"
+    local printer="${PRINTER_NAME:-Brother_DCP_130C}"
+    local testfile="/usr/share/cups/ipptool/get-printer-attributes.test"
+    if ! command -v ipptool &>/dev/null; then
+        log_warn "ipptool not found; skipping IPP verification (install cups-tests to enable)."
+        return 0
+    fi
+    if [[ ! -f "$testfile" ]]; then
+        testfile=$(find /usr/share/cups /usr/share/doc -name 'get-printer-attributes.test' 2>/dev/null | head -n 1)
+    fi
+    if [[ -z "${testfile:-}" || ! -f "$testfile" ]]; then
+        log_warn "ipptool test file not found; skipping IPP verification."
+        return 0
+    fi
+    log_info "Verifying IPP: ipptool ipp://localhost:631/printers/$printer ..."
+    if ipptool -v "ipp://localhost:631/printers/$printer" "$testfile" 2>&1 | grep -q "successful-ok"; then
+        log_info "IPP verification passed (successful-ok)."
+    else
+        log_warn "IPP verification did not return successful-ok; check CUPS and queue $printer."
+    fi
+    if [[ "$mode" == "self-signed" ]]; then
+        log_info "Verifying IPPS: ipptool ipps://localhost:631/printers/$printer ..."
+        if ipptool -X -v "ipps://localhost:631/printers/$printer" "$testfile" 2>&1 | grep -q "successful-ok"; then
+            log_info "IPPS verification passed (successful-ok)."
+        else
+            log_warn "IPPS verification failed; did you trust the CA and is ServerCertificate valid?"
+        fi
+    fi
+}
+
 # Enable and start CUPS service
 setup_cups_service() {
     log_info "Setting up CUPS service..."
@@ -344,6 +645,13 @@ setup_cups_service() {
                 sudo sed -i '/^Port 631/a ServerAlias *' "$cupsd_conf" 2>/dev/null \
                     || echo 'ServerAlias *' | sudo tee -a "$cupsd_conf" > /dev/null
             fi
+
+            # IPP encryption mode (see PLAN_ENCRYPTION_IPP.md). Runs right
+            # after the ServerAlias block so TLS/DefaultEncryption is in place
+            # before the final CUPS restart at the end of this function.
+            # Uses CUPSD_CONF override when set (tests); defaults to the live
+            # $cupsd_conf otherwise.
+            CUPSD_CONF="${CUPSD_CONF:-$cupsd_conf}" ensure_ipp_encryption_mode
 
             # Enable sharing in cupsd.conf
             if grep -q '^Browsing' "$cupsd_conf"; then
@@ -391,6 +699,15 @@ setup_cups_service() {
         # Restart CUPS to apply configuration changes
         log_info "Restarting CUPS to apply sharing configuration..."
         sudo systemctl restart cups
+    fi
+
+    # Ensure IPP encryption mode even for local-only installs (no sharing).
+    # When sharing was enabled the mode was already applied after the
+    # ServerAlias block above; this second call is a no-op in that case
+    # (idempotent) and ensures local-only queues still get
+    # DefaultEncryption IfRequested.
+    if [[ "${PRINTER_SHARED:-false}" != true ]]; then
+        ensure_ipp_encryption_mode
     fi
     
     log_info "CUPS service is running."
@@ -1611,6 +1928,9 @@ display_info() {
 main() {
     log_info "Starting Brother DCP-130C printer driver installation..."
     echo
+
+    parse_encryption_args "$@" || exit 1
+    log_info "IPP encryption mode: $ENCRYPTION_MODE (override with --encryption=unencrypted|self-signed)"
     
     check_root
     check_architecture
@@ -1626,6 +1946,7 @@ main() {
     detect_printer
     configure_printer
     setup_persistent_logging
+    verify_ipp_encryption || true
     test_print
     cleanup
 

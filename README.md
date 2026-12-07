@@ -272,6 +272,34 @@ grep 'ServerAlias' /etc/cups/cupsd.conf
 # Should show: ServerAlias *
 ```
 
+### Android: first print does nothing / asks to "Allow unencrypted" once
+Your phone discovers both `_ipp` and `_ipps` and tries encrypted IPPS first.
+This print server ships in documented-unencrypted mode (`DefaultEncryption
+IfRequested`, no CA to install), so Android holds the first job and shows a
+one-time **"Allow unencrypted?" / "Print without encryption?"** prompt instead
+of contacting port 631. Until you accept, a packet capture shows only mDNS
+queries and zero TCP connections to the Pi — the printer looks dead even
+though CUPS is healthy (proven Dec 2026: `Validate-Job` + `Print-Job`
+succeeded immediately after the tap).
+
+Where the prompt hides: it is a system print-service dialog, not a
+notification from your app. If you missed it, pull down the notification
+shade, or open **Settings → Connected devices → Connection preferences →
+Printing → Default Print Service**, tap the pending job/printer, and accept.
+Then print again — the second attempt goes through on the first try.
+
+```bash
+# On the Pi, confirm the mode:
+grep -A6 'Brother IPP encryption' /etc/cups/cupsd.conf
+# Should show: DefaultEncryption IfRequested (and no ServerCertificate lines)
+```
+
+If your printer was installed before this fix, re-run the installer
+(`sudo ./install_printer.sh`, optionally with `--encryption=self-signed` to
+get real IPPS after a one-time CA install per phone instead of the
+allow-once prompt). After upgrading, clear the Android cache once:
+**Settings → Apps → Default Print Service → Storage → Clear Cache**.
+
 ### Android: stale/dead printers showing up
 Android caches previously discovered printers. If you see old or dead printer
 entries, clear the Android print service cache:
