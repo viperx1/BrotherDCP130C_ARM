@@ -281,7 +281,13 @@ prompts is real IPPS: run the installer with `--encryption=self-signed` and
 **install the printer's certificate once on each device**. After that, every
 print goes through on the first try with no dialogs.
 
-How it works: the installer generates `/etc/cups/ssl/server.crt` on the Pi
+**Fastest path — scan the QR sticker on the printer.** It encodes
+`http://192.168.0.54/printercert/` (if the Pi's IP ever changes, re-run the
+installer to refresh the page + QR): a Polish onboarding page with a big
+install button, the fingerprint to cross-check, and 3-step instructions.
+No typing IPs, no file transfers.
+
+Manual path (same result): the installer generates `/etc/cups/ssl/server.crt` on the Pi
 (`CN=BrotherDCP130C.local`, SANs for the `.local` name **and** the LAN IP, so
 both hostname and IP clients validate cleanly) and publishes it at the live
 CUPS identity. Copy that one file to the device and trust it:

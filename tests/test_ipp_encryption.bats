@@ -314,3 +314,83 @@ EOF
     run bash -c "grep -q -- '--encryption=' '$SCRIPT'"
     [[ "$status" -eq 0 ]]
 }
+
+@test "_ipp_build_cert_webroot creates Polish page with cert copy" {
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=BrotherDCP130C.local" \
+        -addext "subjectAltName=DNS:BrotherDCP130C.local,IP:192.168.0.54" 2>/dev/null
+    run _ipp_build_cert_webroot "$TEST_TMPDIR/webroot" "$TEST_TMPDIR/ssl/testhost.crt" "192.168.0.54"
+    [[ "$status" -eq 0 ]]
+    [[ -f "$TEST_TMPDIR/webroot/printercert/index.html" ]]
+    [[ -f "$TEST_TMPDIR/webroot/printercert/server.crt" ]]
+    [[ -f "$TEST_TMPDIR/webroot/printercert/url.txt" ]]
+    run cat "$TEST_TMPDIR/webroot/printercert/url.txt"
+    [[ "$output" == "http://192.168.0.54/printercert/" ]]
+    run grep -q 'lang="pl"' "$TEST_TMPDIR/webroot/printercert/index.html"
+    [[ "$status" -eq 0 ]]
+    run grep -q 'Zainstaluj certyfikat drukarki' "$TEST_TMPDIR/webroot/printercert/index.html"
+    [[ "$status" -eq 0 ]]
+    run grep -q 'SHA-256:' "$TEST_TMPDIR/webroot/printercert/index.html"
+    [[ "$status" -eq 0 ]]
+    run cmp "$TEST_TMPDIR/ssl/testhost.crt" "$TEST_TMPDIR/webroot/printercert/server.crt"
+    [[ "$status" -eq 0 ]]
+}
+
+@test "_ipp_build_cert_webroot fails gracefully without live cert" {
+    run _ipp_build_cert_webroot "$TEST_TMPDIR/webroot" "$TEST_TMPDIR/ssl/missing.crt" "192.168.0.54"
+    [[ "$status" -ne 0 ]]
+}
+
+@test "_ipp_build_cert_webroot refreshes stale cert copy" {
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=BrotherDCP130C.local" \
+        -addext "subjectAltName=DNS:BrotherDCP130C.local,IP:192.168.0.54" 2>/dev/null
+    _ipp_build_cert_webroot "$TEST_TMPDIR/webroot" "$TEST_TMPDIR/ssl/testhost.crt" "192.168.0.54"
+    echo "stale" > "$TEST_TMPDIR/webroot/printercert/server.crt"
+    _ipp_build_cert_webroot "$TEST_TMPDIR/webroot" "$TEST_TMPDIR/ssl/testhost.crt" "192.168.0.54"
+    run cmp "$TEST_TMPDIR/ssl/testhost.crt" "$TEST_TMPDIR/webroot/printercert/server.crt"
+    [[ "$status" -eq 0 ]]
+}
+
+@test "_ipp_build_cert_webroot generates QR when qrencode exists" {
+    if ! command -v qrencode &>/dev/null; then
+        skip "qrencode not installed"
+    fi
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=x" 2>/dev/null
+    _ipp_build_cert_webroot "$TEST_TMPDIR/webroot" "$TEST_TMPDIR/ssl/testhost.crt" "192.168.0.54"
+    [[ -f "$TEST_TMPDIR/webroot/printercert/qr.png" ]]
+}
+
+@test "setup_cert_landing_page builds page in test mode without systemd" {
+    mkdir -p "$TEST_TMPDIR/ssl"
+    openssl req -x509 -nodes -days 30 -newkey rsa:2048 \
+        -keyout "$TEST_TMPDIR/ssl/testhost.key" -out "$TEST_TMPDIR/ssl/testhost.crt" \
+        -subj "/CN=BrotherDCP130C.local" \
+        -addext "subjectAltName=DNS:BrotherDCP130C.local,IP:192.168.0.54" 2>/dev/null
+    export CERT_WEBROOT="$TEST_TMPDIR/webroot"
+    export CERT_SYSTEMD_DIR="$TEST_TMPDIR/systemd"
+    export ENCRYPTION_IP="192.168.0.54"
+    run setup_cert_landing_page
+    [[ "$status" -eq 0 ]]
+    [[ -f "$TEST_TMPDIR/webroot/printercert/index.html" ]]
+    # No systemd unit in test mode.
+    [[ ! -f "$TEST_TMPDIR/systemd/brother-printer-cert.service" ]]
+}
+
+@test "main calls setup_cert_landing_page and unit serves port 80" {
+    run bash -c "grep -q 'setup_cert_landing_page' '$SCRIPT'"
+    [[ "$status" -eq 0 ]]
+    run bash -c "grep -q 'http.server 80' '$SCRIPT'"
+    [[ "$status" -eq 0 ]]
+    run bash -c "grep -q 'User=nobody' '$SCRIPT'"
+    [[ "$status" -eq 0 ]]
+    run bash -c "grep -q 'printercert' '$SCRIPT' | head -1"
+    [[ "$status" -eq 0 ]]
+}

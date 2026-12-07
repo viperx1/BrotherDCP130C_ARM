@@ -348,3 +348,12 @@ ls -l /etc/cups/ssl/
 ```
 
 **Rollback:** re-run the installer with the opposite flag (`sudo ./install_printer.sh --encryption=unencrypted` or `--encryption=self-signed`). The marker block is replaced and live cert files are restored/removed as described above; then `cupsd -t` and a CUPS restart confirm.
+
+### Certificate landing page + QR sticker (`setup_cert_landing_page()`)
+
+To make *obtaining* the CA effortless (trust itself stays a deliberate one-time user tap — Android mandates it), the installer serves a static onboarding page at **`http://<lan-ip>/printercert/`** (port 80, tiny `python3 http.server` as `nobody` with only `CAP_NET_BIND_SERVICE`, webroot holds just `printercert/{index.html,server.crt,qr.png,url.txt}`). The page is in **Polish** and contains: a big certificate-install button, the SHA-256 fingerprint for the sticker-swap cross-check, 3-step Android/iOS instructions, and the note that the printer already appears in the print dialog by itself.
+
+- The QR sticker encodes `http://<lan-ip>/printercert/` (`qrencode -s 10 -m 4`, ~330 px — scannable after B&W inkjet dither). The PNG is built into the page itself (`qr.png`), so it can be printed from any browser: `qr.png` is also listed in the install summary (`/usr/local/share/brother-printer-cert/printercert/qr.png`).
+- The `server.crt` copy is refreshed on every run (rotation-safe); the QR encodes only the URL, so rotation never invalidates printed stickers.
+- Stable IP required: get a router DHCP reservation for the Pi, or the QR URL and the cert's IP SAN go stale on IP change (the installer regenerates the cert on drift, but the sticker would still point at the old IP).
+- `main()` runs this after `verify_ipp_encryption()`; failures are warn-only and never break printing.

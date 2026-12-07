@@ -780,6 +780,139 @@ verify_ipp_encryption() {
     fi
 }
 
+# _ipp_build_cert_webroot: build the static CA landing page.
+# Pure file operations (testable): copies the live cert, writes url.txt,
+# index.html (Polish) and qr.png (when qrencode is available).
+# Args: webroot live_cert lan_ip
+_ipp_build_cert_webroot() {
+    local webroot="$1" live_cert="$2" lan_ip="$3"
+    local pagedir="$webroot/printercert"
+    local page_url="http://$lan_ip/printercert/"
+    local fp printer_host today
+    mkdir -p "$pagedir" 2>/dev/null || return 1
+    if [[ ! -f "$live_cert" ]]; then
+        log_warn "Live cert not found ($live_cert); landing page skipped."
+        return 1
+    fi
+    cp -f "$live_cert" "$pagedir/server.crt" 2>/dev/null || return 1
+    chmod 644 "$pagedir/server.crt" 2>/dev/null || true
+    echo -n "$page_url" > "$pagedir/url.txt" 2>/dev/null || true
+    fp=$(_ipp_fingerprint "$live_cert" || true)
+    printer_host=$(_ipp_hostname_base)
+    today=$(date +%Y-%m-%d 2>/dev/null || echo "")
+    cat > "$pagedir/index.html" << PAGE
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Certyfikat drukarki Brother DCP-130C</title>
+<style>body{font-family:sans-serif;max-width:40em;margin:1em auto;padding:0 1em;line-height:1.5} .btn{display:inline-block;background:#1a73e8;color:#fff !important;padding:.8em 1.4em;border-radius:.5em;text-decoration:none;font-size:1.2em} code{background:#eee;padding:.2em .4em;word-break:break-all} img{border:1px solid #ccc}</style>
+</head>
+<body>
+<h1>Certyfikat drukarki Brother DCP-130C</h1>
+<p>Zeskanowano kod QR drukarki. <b>Zainstaluj certyfikat raz</b> — potem każde drukowanie działa bez żadnych pytań i potwierdzeń.</p>
+<p><a class="btn" href="server.crt" download="BrotherDCP130C-server.crt">Zainstaluj certyfikat drukarki</a></p>
+<h2>Android</h2>
+<ol>
+<li>Pobierz certyfikat przyciskiem powyżej.</li>
+<li>Otwórz <b>Ustawienia → Zabezpieczenia i prywatność → Więcej ustawień zabezpieczeń → Instaluj certyfikaty → Certyfikat CA</b> (nazwy pozycji mogą się nieznacznie różnić w zależności od telefonu).</li>
+<li>Wybierz pobrany plik i potwierdź. Ostrzeżenie o monitorowaniu sieci oznacza, że ten certyfikat będzie potwierdzał tożsamość drukarki w Twojej sieci — dokładnie o to chodzi.</li>
+</ol>
+<h2>iPhone / iPad</h2>
+<ol>
+<li>Pobierz certyfikat, otwórz go i zainstaluj profil.</li>
+<li>Włącz pełne zaufanie: <b>Ustawienia → Ogólne → To urządzenie → Ustawienia zaufania certyfikatów</b>.</li>
+</ol>
+<h2>Sprawdź odcisk (zabezpieczenie przed podmianą naklejki)</h2>
+<p>Po instalacji porównaj odcisk palca certyfikatu z poniższym:</p>
+<p><code>SHA-256: $fp</code></p>
+<p>Musi być identyczny. W razie wątpliwości rozstrzyga odcisk wydrukowany przez instalator na Raspberry Pi.</p>
+<h2>Drukarka</h2>
+<ul>
+<li>Nazwa w sieci: <b>$printer_host</b>, kolejka: <b>$PRINTER_NAME</b>, adres: <b>$lan_ip</b> (strona wygenerowana $today).</li>
+<li>Drukarka pojawia się sama w oknie drukowania (wykrywanie sieciowe) — nic więcej nie trzeba konfigurować.</li>
+</ul>
+<p><img src="qr.png" alt="Kod QR do tej strony" width="200"></p>
+</body>
+</html>
+PAGE
+    chmod 644 "$pagedir/index.html" "$pagedir/url.txt" 2>/dev/null || true
+    if command -v qrencode &>/dev/null; then
+        # -s 10 -m 4: ~330px, scannable even after B&W inkjet dither, still small.
+        qrencode -o "$pagedir/qr.png" -s 10 -m 4 "$page_url" 2>/dev/null || log_warn "qrencode failed; QR code not generated."
+        chmod 644 "$pagedir/qr.png" 2>/dev/null || true
+    else
+        log_warn "qrencode not found; landing page works but qr.png was not generated."
+    fi
+    log_info "Certificate landing page ready: $page_url (fingerprint ${fp:-unknown})."
+}
+
+# setup_cert_landing_page: serve the CA + Polish onboarding page on port 80.
+# Tiny static endpoint: python3 http.server as nobody (CAP_NET_BIND_SERVICE),
+# webroot holds only printercert/{index.html,server.crt,qr.png,url.txt}.
+# The QR sticker on the printer encodes http://<lan-ip>/printercert/.
+setup_cert_landing_page() {
+    local webroot="${CERT_WEBROOT:-/usr/local/share/brother-printer-cert}"
+    local unitdir="${CERT_SYSTEMD_DIR:-/etc/systemd/system}"
+    local unit="$unitdir/brother-printer-cert.service"
+    local lan_ip="${ENCRYPTION_IP:-}"
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if [[ -z "$lan_ip" ]]; then
+        lan_ip="192.168.0.54"
+    fi
+    log_info "Setting up certificate landing page at http://$lan_ip/printercert/ ..."
+    local use_sudo=""
+    if [[ "$webroot" == "/usr/local/share/brother-printer-cert" && "$unitdir" == "/etc/systemd/system" ]]; then
+        use_sudo="sudo"
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        if ! command -v qrencode &>/dev/null; then
+            log_info "Installing qrencode for QR code generation..."
+            sudo apt-get install -y qrencode 2>&1 | tail -2 || log_warn "Could not install qrencode; continuing without QR image."
+        fi
+        $use_sudo mkdir -p "$webroot" 2>/dev/null || true
+        $use_sudo chmod 755 "$webroot" 2>/dev/null || true
+    else
+        mkdir -p "$webroot" 2>/dev/null || true
+    fi
+    # Build the page (runs as root on the Pi, so live-cert reads never fail
+    # on permissions; world-readable webroot by design - cert is public).
+    local live_cert
+    live_cert="$(_ipp_ssl_dir)/$(_ipp_hostname_base).crt"
+    if ! _ipp_build_cert_webroot "$webroot" "$live_cert" "$lan_ip"; then
+        log_warn "Landing page build failed; skipping cert endpoint."
+        return 1
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo tee "$unit" > /dev/null << UNIT
+[Unit]
+Description=Brother DCP-130C printer certificate landing page (port 80)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/usr/bin/python3 -m http.server 80 --directory $webroot
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        $use_sudo systemctl daemon-reload 2>/dev/null || true
+        $use_sudo systemctl enable --now brother-printer-cert 2>/dev/null \
+            || log_warn "Could not start brother-printer-cert; run: sudo systemctl enable --now brother-printer-cert"
+    else
+        log_info "(test mode) unit file skipped; page built at $webroot/printercert/"
+    fi
+}
+
 # Enable and start CUPS service
 setup_cups_service() {
     log_info "Setting up CUPS service..."
@@ -2081,6 +2214,8 @@ display_info() {
         log_info "         Settings > Apps > Default Print Service > Storage > Clear Cache"
         if [[ -n "$ip_addr" ]]; then
             log_info "CUPS web interface: http://${ip_addr}:631"
+            log_info "Certificate onboarding (Polish, QR-ready): http://${ip_addr}/printercert/"
+            log_info "QR sticker image: /usr/local/share/brother-printer-cert/printercert/qr.png"
         fi
     else
         log_info "Printer sharing: DISABLED (local only)"
@@ -2119,6 +2254,7 @@ main() {
     configure_printer
     setup_persistent_logging
     verify_ipp_encryption || true
+    setup_cert_landing_page || true
     test_print
     cleanup
 
