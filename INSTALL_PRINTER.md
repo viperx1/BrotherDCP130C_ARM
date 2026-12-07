@@ -295,6 +295,17 @@ PDF→PostScript renderer to Ghostscript:
   same file with explicit `-o pdftops-renderer=poppler` reproduces the
   warning (mechanism check); a color print completes unchanged.
 
+### `ensure_page_log()`
+
+Called at the start of `setup_persistent_logging()`. The Pi shipped a bare
+`PageLogFormat` line (no value), so CUPS wrote no `/var/log/cups/page_log`
+and per-page accounting was silently off. The function writes exactly one
+CUPS-default line
+`PageLogFormat "%p %u %j %T %P %C %{job-billing} %{job-originating-host-name} %{job-name} %{media} %{sides}"`
+(replaces bare/wrong values, appends when missing, no-op when already set).
+No restart of its own — `setup_persistent_logging()` restarts CUPS once after.
+Proven 2026-12-07: bare line on line 9 replaced, `page_log` appears after the next job.
+
 ---
 
 ## 13. Test Print

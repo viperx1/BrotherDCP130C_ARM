@@ -1595,6 +1595,64 @@ detect_printer() {
 #      pair per user print to /var/log/brother_dcp130c_prints.log.
 #   3. A logrotate config so the persistent log never fills the disk.
 # Idempotent: safe to re-run. Does not submit any jobs itself.
+# ensure_page_log: set CUPS PageLogFormat so /var/log/cups/page_log is written.
+# Proven 2026-12-07 (see PLAN_PRINTER_SIDE_FIXES.md §1): Pi cupsd.conf has a bare
+# `PageLogFormat` line (no value), so per-page accounting is silently off and
+# /var/log/cups/page_log is missing. CUPS default format string restores it.
+# Idempotent: single line, replaces bare/wrong values, appends when missing.
+# Uses CUPSD_CONF override (tests); needs sudo only for live /etc paths.
+# No CUPS restart here - caller (setup_persistent_logging) restarts once.
+ensure_page_log() {
+    local conf desired use_sudo tmp
+    conf=$(_ipp_conf_path)
+    desired='PageLogFormat "%p %u %j %T %P %C %{job-billing} %{job-originating-host-name} %{job-name} %{media} %{sides}"'
+    use_sudo=""
+    if _ipp_use_sudo "$conf"; then
+        use_sudo="sudo"
+    fi
+    if [[ ! -f "$conf" ]]; then
+        log_warn "cupsd.conf not found at $conf; skipping PageLogFormat."
+        return 0
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        if $use_sudo grep -qxF -- "$desired" "$conf" 2>/dev/null; then
+            log_info "PageLogFormat already set."
+            return 0
+        fi
+    else
+        if grep -qxF -- "$desired" "$conf" 2>/dev/null; then
+            log_info "PageLogFormat already set."
+            return 0
+        fi
+    fi
+    tmp=$(mktemp)
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cat "$conf" > "$tmp" 2>/dev/null || cat "$conf" > "$tmp" || true
+    else
+        cat "$conf" > "$tmp" || true
+    fi
+    # Drop every existing PageLogFormat line (bare, wrong, or duplicated),
+    # then append exactly one correct line.
+    grep -v '^PageLogFormat' "$tmp" > "${tmp}.new" || true
+    echo "$desired" >> "${tmp}.new"
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cp -n "$conf" "${conf}.bak-pagelog" 2>/dev/null || true
+        $use_sudo cp "${tmp}.new" "$conf" 2>/dev/null || {
+            log_warn "Could not write PageLogFormat to $conf."
+            rm -f "$tmp" "${tmp}.new"
+            return 0
+        }
+    else
+        cp "${tmp}.new" "$conf" || {
+            log_warn "Could not write PageLogFormat to $conf."
+            rm -f "$tmp" "${tmp}.new"
+            return 0
+        }
+    fi
+    rm -f "$tmp" "${tmp}.new"
+    log_info "PageLogFormat set (page_log accounting enabled)."
+}
+
 setup_persistent_logging() {
     log_info "Setting up persistent print logging..."
     local persist_log="/var/log/brother_dcp130c_prints.log"
@@ -1606,6 +1664,8 @@ setup_persistent_logging() {
     sudo chmod 640 "$persist_log" 2>/dev/null || true
 
     # 2. CUPS history + log level so completed jobs stay queryable
+    # Page accounting first (own function for testability; restart happens once below).
+    CUPSD_CONF="${CUPSD_CONF:-$cupsd_conf}" ensure_page_log || true
     if [[ -f "$cupsd_conf" ]]; then
         sudo cp -n "$cupsd_conf" "${cupsd_conf}.bak-persist" 2>/dev/null || true
         # LogLevel warn -> info (needed for page_log/job history; debug would be too noisy)
