@@ -262,6 +262,16 @@ in the CUPS job options and translate them to `BRMonoColor=BrMono`, so the
 Brother driver receives the grayscale instruction in its native format.
 If you installed before this fix, re-run the installer.
 
+That covers the *option* half. The *rendering* half: Poppler's `pdftops`
+cannot produce grayscale PostScript, so B&W PDFs used to log `Poppler is not
+able to convert to grayscale/monochrome PostScript` and print in color anyway.
+The installer now defaults the queue to the Ghostscript renderer
+(`lpadmin -p Brother_DCP_130C -o pdftops-renderer=gs`), which converts
+correctly — B&W jobs complete with no Poppler warning. Per-job override:
+`lp -o print-color-mode=monochrome -o pdftops-renderer=gs file.pdf`
+(queue default already does this; use `-o pdftops-renderer=pdftops` only to
+reproduce the old behavior for comparison).
+
 ### Android: "printing service is not enabled" error
 This is caused by a hostname mismatch — Android connects using the
 mDNS-discovered name but CUPS only accepts its own `ServerName` by default.
