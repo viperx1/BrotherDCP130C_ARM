@@ -1967,6 +1967,99 @@ ensure_stable_uuid() {
 }
 
 # Configure printer in CUPS
+# ensure_valid_resolution: rewrite a Brother PPD's *Resolution block to
+# CUPS-valid numeric DPI choice names. Proven 2026-12-08 (see
+# PLAN_PRINTER_SIDE_FIXES.md §3): the stock Brother DCP-130C PPD advertises
+# named quality modes (Draft/Fast/Normal/Fine/Photo/Highest) with empty
+# PostScript snippets, and CUPS 2.4 logs `Bad resolution "<name>"` for each
+# on every reload. The backend handles quality internally (snippets are
+# empty), so only the choice NAMES are CUPS-invalid - behavior is unchanged
+# by renaming. Mapping preserves user-facing translations and empty snippets:
+#   Draft->150dpi, Fast->300dpi, Normal->600dpi (default),
+#   Fine->600x600dpi, Photo->600x1200dpi, Highest->1200dpi.
+# (1200dpi matches this repo's own generated fallback PPD precedent.)
+# Translations after "/" stay byte-identical to stock
+# (Fast, Fast Normal, Normal, Fine, Photo, Highest).
+# Idempotent: PPDs whose choices are all numeric are left byte-identical;
+# PPDs with no *Resolution block are left alone. Takes an explicit PPD path;
+# uses sudo only for live /etc paths. Callers: configure_printer() on the
+# staged PPD before lpadmin and on the installed PPD after queue setup.
+# Rollback: reinstall queue from the stock PPD (or git-stash the block).
+ensure_valid_resolution() {
+    local ppd="$1"
+    local use_sudo="" src tmp
+    if [[ -z "$ppd" ]]; then
+        log_warn "ensure_valid_resolution: no PPD path given."
+        return 0
+    fi
+    if _ipp_use_sudo "$ppd"; then
+        use_sudo="sudo"
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        [[ -f "$ppd" ]] || { log_warn "PPD not found at $ppd; skipping resolution fix."; return 0; }
+    else
+        [[ -f "$ppd" ]] || { log_warn "PPD not found at $ppd; skipping resolution fix."; return 0; }
+    fi
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo grep -q '^\*OpenUI \*Resolution' "$ppd" 2>/dev/null || { log_info "No *Resolution block in $ppd; leaving alone."; return 0; }
+    else
+        grep -q '^\*OpenUI \*Resolution' "$ppd" 2>/dev/null || { log_info "No *Resolution block in $ppd; leaving alone."; return 0; }
+    fi
+    # Any non-numeric choice name? (valid: 600dpi or 600x600dpi forms).
+    # NOTE: stock Brother PPDs separate "*Resolution" from the choice name
+    # with a TAB, not a space - match both.
+    local bad
+    if [[ -n "$use_sudo" ]]; then
+        bad=$($use_sudo awk '/^\*OpenUI \*Resolution/{inb=1} inb && /^\*Resolution[ \t]/{print} /^\*CloseUI: \*Resolution/{inb=0}' "$ppd" 2>/dev/null | grep -v -E '^\*Resolution[ \t][0-9]+(x[0-9]+)?dpi/' || true)
+    else
+        bad=$(awk '/^\*OpenUI \*Resolution/{inb=1} inb && /^\*Resolution[ \t]/{print} /^\*CloseUI: \*Resolution/{inb=0}' "$ppd" 2>/dev/null | grep -v -E '^\*Resolution[ \t][0-9]+(x[0-9]+)?dpi/' || true)
+    fi
+    if [[ -z "$bad" ]]; then
+        log_info "PPD Resolution choices already valid in $ppd."
+        return 0
+    fi
+    src=$(mktemp)
+    tmp=$(mktemp)
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cat "$ppd" > "$src" 2>/dev/null || cat "$ppd" > "$src" || true
+    else
+        cat "$ppd" > "$src" || true
+    fi
+    awk '
+        /^\*OpenUI \*Resolution/ {
+            print "*OpenUI *Resolution/Quality: PickOne"
+            print "*OrderDependency: 14 AnySetup *Resolution"
+            print "*DefaultResolution: 600dpi"
+            print "*Resolution 150dpi/Fast: \"\""
+            print "*Resolution 300dpi/Fast Normal: \"\""
+            print "*Resolution 600dpi/Normal: \"\""
+            print "*Resolution 600x600dpi/Fine: \"\""
+            print "*Resolution 600x1200dpi/Photo: \"\""
+            print "*Resolution 1200dpi/Highest: \"\""
+            inb=1; next
+        }
+        inb && /^\*CloseUI: \*Resolution/ { print "*CloseUI: *Resolution"; inb=0; next }
+        inb { next }
+        { print }
+    ' "$src" > "$tmp"
+    if [[ -n "$use_sudo" ]]; then
+        $use_sudo cp -n "$ppd" "${ppd}.bak-resolution" 2>/dev/null || true
+        $use_sudo cp "$tmp" "$ppd" 2>/dev/null || {
+            log_warn "Could not write Resolution fix to $ppd."
+            rm -f "$src" "$tmp"
+            return 0
+        }
+    else
+        cp "$tmp" "$ppd" || {
+            log_warn "Could not write Resolution fix to $ppd."
+            rm -f "$src" "$tmp"
+            return 0
+        }
+    fi
+    rm -f "$src" "$tmp"
+    log_info "PPD Resolution block rewritten to numeric DPI in $ppd."
+}
+
 configure_printer() {
     log_info "Configuring printer in CUPS..."
 
@@ -2043,6 +2136,20 @@ configure_printer() {
 COLORPATCH
         ppd_file="$patched_ppd"
     fi
+
+    # Normalize *Resolution choice names to numeric DPI so CUPS 2.4 stops
+    # logging `Bad resolution` on every reload (PLAN_PRINTER_SIDE_FIXES.md §3).
+    # Never edits vendor files in place: work on a /tmp copy (matches the
+    # COLORPATCH discipline above). No-op for already-valid PPDs.
+    if [[ -n "$ppd_file" && -f "$ppd_file" ]]; then
+        if [[ "$ppd_file" != /tmp/* ]]; then
+            local staged_ppd
+            staged_ppd=$(mktemp /tmp/brother_dcp130c_staged.XXXXXX.ppd)
+            cp "$ppd_file" "$staged_ppd"
+            ppd_file="$staged_ppd"
+        fi
+        ensure_valid_resolution "$ppd_file"
+    fi
     
     # Check if we also have a PPD via lpinfo -m (CUPS driver list)
     if [[ -z "$ppd_file" ]]; then
@@ -2070,6 +2177,11 @@ COLORPATCH
             sudo lpadmin -d "$PRINTER_NAME"
             sudo cupsenable "$PRINTER_NAME"
             sudo cupsaccept "$PRINTER_NAME"
+            # Same installed-PPD repair as the main path (driver-supplied PPD
+            # carries the same named quality modes).
+            if [[ -f "/etc/cups/ppd/${PRINTER_NAME}.ppd" ]]; then
+                ensure_valid_resolution "/etc/cups/ppd/${PRINTER_NAME}.ppd"
+            fi
             # Pin stable UUID on this path too (early return)
             ensure_stable_uuid
             log_info "Printer configured successfully."
@@ -2177,6 +2289,9 @@ PPEOF
         if grep -q 'cupsFilter2.*brother_grayscale_prefilter' "$installed_ppd"; then
             sudo sed -i '/cupsFilter2.*brother_grayscale_prefilter/d' "$installed_ppd"
         fi
+        # Repair pre-existing installs whose PPD predates the staged fix above
+        # (also covers the lpinfo -m driver path, which has no staged PPD).
+        ensure_valid_resolution "$installed_ppd"
     fi
 
     # Debug: verify PPD options are visible to CUPS
