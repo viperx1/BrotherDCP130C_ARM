@@ -32,6 +32,14 @@ All below were observed tonight on `BrotherDCP130C (192.168.0.54)`, all fixable 
 - `error_log` 18:26:51/58 + 18:38:03: `[Client N] Limiting Get-Jobs response to 500 jobs`. `lpstat -W completed` as non-owner hides others (JobPrivate), so history looks empty while CUPS carries 500.
 - Fix: `MaxJobs 100` + `PreserveJobHistory 7d` (or `On` + weekly `cancel -a -x` cron documented), keep `PreserveJobFiles No`. Update `lib_persistent_log.sh` rotation comment.
 - Test: `test_logging_and_config.bats` asserts new values, no dup lines.
+- REJECTED 2026-12-08 by user - potential future issue only, nothing proven:
+  live spool is 22 files / 92K, cupsd RSS 7.8 MB, 21 retained jobs vs the
+  500 cap, i.e. no truncation, no pressure, no slowdown. The 13 `Limiting
+  Get-Jobs` hits fire on uncapped requests (our own `lpstat -W completed`
+  polling included - confirmed 00:06:54 during verification) and a lower
+  MaxJobs would not silence them. `MaxJobs 500` stays (also asserted by
+  `test_persistent_logging.bats`). Revisit only if retained history ever
+  actually approaches 500.
 
 ## 5. `ErrorPolicy retry-job` can loop on hard backend failure (proven config, not yet triggered)
 
