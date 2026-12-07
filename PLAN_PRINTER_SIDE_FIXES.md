@@ -21,6 +21,11 @@ All below were observed tonight on `BrotherDCP130C (192.168.0.54)`, all fixable 
 - `error_log` on every CUPS reload lists 6x `Bad resolution ... for Brother_DCP_130C`. PPD `Resolution` keywords do not match CUPS 2.4 expected `HWResolution`/numeric DPI.
 - Fix: patch installed PPD `*Resolution` block to valid DPI list for DCP-130C (e.g. `600dpi`), keep display names via `*OpenUI *Resolution`. `cupsd -t` + `grep -i resolution` clean.
 - Test: extend `test_driver_modifications.bats` to assert zero `Bad resolution` after reload.
+- CONFIRMED 2026-12-08: `ensure_valid_resolution()` rewrites choices to
+  `150dpi/300dpi/600dpi/600x600dpi/600x1200dpi/1200dpi` (translations + empty
+  snippets byte-identical, default `600dpi`). Live: full `systemctl restart
+  cups` → `Bad resolution` count 72 → 72 (zero new lines), `cupsd -t` OK,
+  queue undisturbed. Tests: `tests/test_ppd_resolution.bats` 8/8.
 
 ## 4. Job-history bloat: `MaxJobs 500` + `Limiting Get-Jobs to 500` (proven)
 
