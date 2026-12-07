@@ -306,6 +306,24 @@ CUPS-default line
 No restart of its own — `setup_persistent_logging()` restarts CUPS once after.
 Proven 2026-12-07: bare line on line 9 replaced, `page_log` appears after the next job.
 
+### `ensure_valid_resolution()`
+
+Called in `configure_printer()` on the staged PPD before `lpadmin` (via a
+`/tmp` copy — vendor files under `/usr/share` are never edited in place)
+and on the installed `/etc/cups/ppd/<queue>.ppd` after queue setup (repairs
+pre-existing installs and the `lpinfo -m` driver path, which has no staged
+PPD). The stock Brother DCP-130C PPD names its quality modes
+`Draft/Fast/Normal/Fine/Photo/Highest` (TAB-separated, empty snippets —
+the backend handles quality internally), and CUPS 2.4 logs `Bad resolution`
+for each on every reload. The function rewrites only the choice names to
+`150dpi/300dpi/600dpi/600x600dpi/600x1200dpi/1200dpi`, keeps translations
+(`Fast`, `Fast Normal`, …) and empty snippets byte-identical, and sets
+`*DefaultResolution: 600dpi` — zero driver-behavior change. Idempotent
+(all-numeric PPDs left byte-identical; PPDs without a `*Resolution` block,
+e.g. this repo's generated fallback, untouched). Verify live with
+`sudo systemctl reload cups` then `grep -i 'Bad resolution'`
+`/var/log/cups/error_log` — zero new lines.
+
 ---
 
 ## 13. Test Print
