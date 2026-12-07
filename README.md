@@ -251,7 +251,18 @@ cp brscan2-0.2.5-1.i386.deb /tmp/brother_dcp130c_scanner_install/brscan2.deb
 ### Print job stuck in queue
 - Check printer status: `lpstat -p Brother_DCP_130C`
 - Cancel stuck jobs: `cancel -a Brother_DCP_130C`
+- Re-enable the queue after canceling: `sudo cupsenable Brother_DCP_130C`
 - Restart CUPS: `sudo systemctl restart cups`
+
+Why `retry-job` stays: `cupsd.conf` sets `ErrorPolicy retry-job`, so CUPS
+keeps a stalled job queued instead of disabling the printer. That is what
+you want for paper-out/jams — proven 2026-12-07 when a jammed color job
+waited through the blockage and completed on its own after the jam was
+cleared, with zero re-send. So if the printer shows "Receiving data" or
+the queue says "Sending data to printer" with no progress: check paper/jam
+first and wait. Only `cancel -a` a job that is wedged with no printer-side
+cause (e.g. canceled-job residue filling the buffer), then `cupsenable` —
+canceling a merely stalled job destroys it and you must re-send.
 
 ### Android: color settings ignored
 CUPS maps IPP `print-color-mode=monochrome` to the PPD's standard `ColorModel`

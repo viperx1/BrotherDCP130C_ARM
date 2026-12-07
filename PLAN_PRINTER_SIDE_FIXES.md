@@ -37,6 +37,14 @@ All below were observed tonight on `BrotherDCP130C (192.168.0.54)`, all fixable 
 
 - `cupsd.conf` sets `ErrorPolicy retry-job`. If USB drops mid-job, CUPS retries forever instead of stopping the queue.
 - Fix: keep `retry-job` for paper-out (desired) but document `cancel -a` + `cupsenable` recovery in README, and add `verify_queue.sh` note. Only change to `stop-printer` if we see a loop in the wild.
+- CONFIRMED 2026-12-08: `retry-job` is INTENTIONAL - proven correct 2026-12-07
+  when jammed Job 75 waited through the blockage and completed alone after
+  the jam was cleared (canceling, as with Job 74, destroys the job). Zero
+  `retry-job` loop incidents in `error_log` to date. Docs-only fix: README
+  "Print job stuck in queue" now explains wait-vs-cancel + `cupsenable`,
+  `verify_queue.sh` header carries the pointer. Tests:
+  `tests/test_error_policy_docs.bats` 5/5 (incl. guard that the installer
+  never switches to `stop-printer`).
 
 ## 6. Transient `brlpdwrapperdcp130c not available` on reinstall (proven Dec 4)
 
