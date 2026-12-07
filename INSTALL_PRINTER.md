@@ -338,17 +338,24 @@ first-time installs still cross it. Accepts explicit paths (tests).
 
 ### `ensure_brcups_cache()`
 
-Speed fix (see `PLAN_SPEED_OPTIMIZATION.md` §3.1): the i386
+Speed fix (see `PLAN_SPEED_OPTIMIZATION.md` §3.1/§6): the i386
 `brcupsconfpt1` costs 10–11s under `qemu-user-static` on Pi 2B for *every*
-job, even when the CUPS options are identical to the previous job. The
-RCFILE it writes persists, so re-running is pure overhead. The function
-patches `brlpdwrapperdcp130c(.real)` to cache the last `CUPSOPTION` in
-`/var/cache/brother_dcp130c_last_opts`; on hit the binary is skipped,
-on miss it runs and the cache is updated. Called after the grayscale
-patch in `install_drivers()` and after the shim in
-`setup_persistent_logging()` (covers upgrades). Idempotent
-(marker-guarded), backup `${filter}.bak-brcups-cache`. Proven 2026-12-08:
-offline `brcupsconfpt1 dt=10.392s` → cache hit `~0.01s`.
+job, even when the effective CUPS options match the previous job (the
+common phone-reprint case). The RCFILE it writes persists, so re-running is
+pure overhead. The function patches `brlpdwrapperdcp130c(.real)` to cache
+the NORMALIZED last `CUPSOPTION` in
+`/var/cache/cups/brother_dcp130c_last_opts` (root:lp 0770, lp-writable —
+`/var/cache` itself is root-only and the lp filter user silently fails
+there, proven by job 80): volatile per-job tokens (`job-uuid`,
+`date-time-at-*`, `time-at-*`, `document-name-supplied`,
+`job-originating-host-name`) are stripped before comparing, or the cache
+would never hit. On hit the binary is skipped, on miss it runs and the
+cache is updated. Called after the grayscale patch in `install_drivers()`
+and after the shim in `setup_persistent_logging()` (covers upgrades;
+v1→v2 auto-upgrade + path migration included). Idempotent
+(marker-guarded), backup `${filter}.bak-brcups-cache`. Proven 2026-12-08
+in production: identical text jobs 81→82 went 27s→15s (12s saved), zero
+errors, `page_log` + `START/END exit=0`.
 
 ---
 

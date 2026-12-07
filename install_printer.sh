@@ -2391,11 +2391,14 @@ PPEOF
 # phone-reprint case). The RCFILE it writes persists, so re-running with
 # identical options is pure overhead. This patch wraps the brcupsconfpt1
 # block in brlpdwrapperdcp130c.real with a cache check:
-# /var/cache/brother_dcp130c_last_opts holds the last CUPSOPTION; on hit
-# the 11s binary is skipped entirely. On miss (or first run) the binary
-# runs and the cache is updated. Idempotent (marker-guarded), check-only
-# when already patched. Accepts explicit filter path (tests); defaults to
-# both known filter locations. Rollback: delete the marker block or restore
+# /var/cache/brother_dcp130c_last_opts holds the NORMALIZED last CUPSOPTION
+# (volatile job-uuid/time-at/date-time/document-name-supplied stripped -
+# they differ per job but never affect RCFILE, so exact-string caching would
+# never hit); on hit the 11s binary is skipped entirely. On miss (or first
+# run) the binary runs and the cache is updated. Idempotent
+# (marker-guarded, v1->v2 auto-upgrade), check-only when already patched.
+# Accepts explicit filter path (tests); defaults to both known filter
+# locations. Rollback: delete the marker block or restore
 # ${filter}.bak-brcups-cache.
 ensure_brcups_cache() {
     local filter_real="${1:-}"
@@ -2410,11 +2413,28 @@ ensure_brcups_cache() {
         if [[ ! -f "$f" ]]; then
             continue
         fi
-        if grep -q 'BRCUPS cache' "$f" 2>/dev/null; then
+        local use_sudo=""
+        if [[ "$f" == /usr/* || "$f" == /etc/* ]] && [[ $EUID -ne 0 ]]; then
+            use_sudo="sudo"
+        fi
+        # Migrate lp-unwritable cache path (/var/cache is root-only; lp
+        # runs filters and silently failed to write). CUPS cache dir is
+        # root:lp 0770 and lp-writable (proven live 2026-12-08, job 80
+        # completed but cache file missing).
+        if grep -q '/var/cache/brother_dcp130c_last_opts' "$f" 2>/dev/null; then
+            $use_sudo sed -i 's|/var/cache/brother_dcp130c_last_opts|/var/cache/cups/brother_dcp130c_last_opts|g' "$f" 2>/dev/null || \
+                sed -i 's|/var/cache/brother_dcp130c_last_opts|/var/cache/cups/brother_dcp130c_last_opts|g' "$f" || true
+            log_info "Migrated BRCUPS cache path to lp-writable /var/cache/cups in $f."
+        fi
+        if grep -q 'BRCUPS cache v2' "$f" 2>/dev/null && grep -q '/var/cache/cups/brother_dcp130c_last_opts' "$f" 2>/dev/null; then
             log_info "BRCUPS cache already installed in $f."
             continue
         fi
-        if ! grep -q 'brcupsconfpt1' "$f" 2>/dev/null; then
+        local has_v1=0
+        if grep -q 'BRCUPS cache' "$f" 2>/dev/null; then
+            has_v1=1
+        fi
+        if [[ "$has_v1" -eq 0 ]] && ! grep -q 'brcupsconfpt1' "$f" 2>/dev/null; then
             log_warn "No brcupsconfpt1 block in $f; skipping cache patch."
             continue
         fi
@@ -2431,14 +2451,7 @@ import sys
 src, dst = sys.argv[1], sys.argv[2]
 with open(src) as fh:
     content = fh.read()
-old = '''if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
-  if [ $DEBUG = 0 ]; then
-     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
-  else
-     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
-  fi
-fi'''
-new = '''# --- BRCUPS cache (speed): skip 11s qemu when options unchanged ---
+old_v1 = '''# --- BRCUPS cache (speed): skip 11s qemu when options unchanged ---
 _BRCUPS_CACHE="/var/cache/brother_dcp130c_last_opts"
 _BRCUPS_HIT=0
 if [ -f "$_BRCUPS_CACHE" ] && [ -f "/usr/local/Brother/Printer/dcp130c/inf/brdcp130crc" ]; then
@@ -2457,8 +2470,47 @@ fi
   printf '%s' "$CUPSOPTION" > "$_BRCUPS_CACHE" 2>/dev/null || true
 fi
 # --- End BRCUPS cache ---'''
-assert old in content, "brcupsconfpt1 block not found"
-content = content.replace(old, new, 1)
+old_clean = '''if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
+  if [ $DEBUG = 0 ]; then
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
+  else
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
+  fi
+fi'''
+new = '''# --- BRCUPS cache v2 (speed): skip 11s qemu when effective options unchanged ---
+# Normalized key: volatile per-job tokens (job-uuid/time-at/date-time/
+# document-name-supplied/originating-host-name) differ every job but never
+# affect RCFILE, so exact-string caching would never hit. Strip them.
+# Path is /var/cache/cups (root:lp 0770, lp-writable; /var/cache is
+# root-only and the lp filter user silently fails there - job 80 proof).
+_BRCUPS_CACHE="/var/cache/cups/brother_dcp130c_last_opts"
+_brcups_norm() {
+  printf '%s' "$1" | sed -e 's/job-uuid=[^ ]*//g' -e 's/date-time-at-[^ ]*//g' -e 's/time-at-[^ ]*//g' -e 's/document-name-supplied=[^ ]*//g' -e 's/job-originating-host-name=[^ ]*//g' | tr -s ' ' | sed -e 's/^ //;s/ $//'
+}
+_BRCUPS_KEY="$(_brcups_norm "$CUPSOPTION")"
+_BRCUPS_HIT=0
+if [ -f "$_BRCUPS_CACHE" ] && [ -f "/usr/local/Brother/Printer/dcp130c/inf/brdcp130crc" ]; then
+  if [ "$(cat "$_BRCUPS_CACHE" 2>/dev/null)" = "$_BRCUPS_KEY" ]; then
+    _BRCUPS_HIT=1
+  fi
+fi
+if [ "$_BRCUPS_HIT" = "0" ]; then
+if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
+  if [ $DEBUG = 0 ]; then
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
+  else
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
+  fi
+fi
+  printf '%s' "$_BRCUPS_KEY" > "$_BRCUPS_CACHE" 2>/dev/null || true
+fi
+# --- End BRCUPS cache v2 ---'''
+if old_v1 in content:
+    content = content.replace(old_v1, new, 1)
+elif old_clean in content:
+    content = content.replace(old_clean, new, 1)
+else:
+    raise SystemExit("brcupsconfpt1 block not found (neither v1 nor clean)")
 with open(dst, "w") as out:
     out.write(content)
 PYEOF
