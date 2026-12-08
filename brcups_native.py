@@ -184,7 +184,14 @@ def main(argv):
         out.write(header + "\n")
         for k in order:
             out.write("%s=%s\n" % (k, pairs[k]))
+    # lp filter user owns the new inode after replace (tmp+rename); force
+    # 644 so monitoring (chris) and future runs keep working. Proven need:
+    # without this the RCFILE went lp:lp 600 and broke offline reads.
     os.replace(tmp, rc_path)
+    try:
+        os.chmod(rc_path, 0o644)
+    except OSError:
+        pass
     return 0
 
 
