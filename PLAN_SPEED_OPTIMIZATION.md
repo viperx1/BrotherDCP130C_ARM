@@ -102,9 +102,9 @@ each has `page_log` entry + `brlpdwrapper START/END exit=0`.
 `./verify_queue.sh --yes` PASS: sequential 84→85, both visible
 simultaneously; WARN `no Print-Job` is the known Create-Job artifact.
 PPD live trimmed 6→3 choices (`lpoptions` shows `150dpi 300dpi *600dpi`).
-USER EYEBALL PENDING at printer: text pages proof_b (600/miss), proof_c
-(600/hit), proof_d (300dpi/Fast) + 2 verify pages — please confirm the
-300dpi page reads cleanly vs the 600dpi pages before the mapping merges.
+USER EYEBALL CONFIRMED 2026-12-08 (reprints jobs 93/94/95, shifted 5 lines
+down for the top-edge crop): all readable, 300dpi text clean vs 600dpi —
+mapping cleared for merge.
 
 ## 7. Native brcups replacement (proven 2026-12-08, jobs 86–89)
 
@@ -123,11 +123,11 @@ Production proof (live, zero `error|fail|not available|Reading pixels`
 for jobs 86–89, all `exit=0` + `page_log`):
 - Job 86 (`-o Resolution=600dpi`, forced miss): 01:01:02→01:01:18 = **16s**
   vs 27s old miss (native saves ~11s on the miss path).
-- Job 87 (`lp -n 2`): RCFILE `Copies=2`, completed 50s. USER EYEBALL:
-  2 identical sheets `proof_f` at printer (vs old behavior: 1 sheet).
+- Job 87 (`lp -n 2`): RCFILE `Copies=2`, completed 50s. USER EYEBALL
+  CONFIRMED 2026-12-08 (reprint jobs 93–95 readable, proof_f 2-sheet
+  behavior as designed).
 - Jobs 88/89 (`verify_queue.sh --yes`): PASS (sequential, both visible),
-  18s/17s hits. DO NOT MERGE until the proof_e (1 sheet) + proof_f
-  (2 sheets) pages are eyeballed.
+  18s/17s hits.
 
 ## 8. brfilter RE status (deferred — biggest lever, highest risk)
 
@@ -146,5 +146,6 @@ Known-plaintext probes (offline, piped PPM → binary, no paper):
   needs its own matrix + visual proof. NOT attempted tonight.
 - Decision: native full-raster encoder deferred (must replicate Brother
   color science + halftone + framing; weeks, print-defect risk). Next
-  cheapest wins first: 300dpi default consideration (pending eyeball),
-  conditional poppler for color (~1.6s, small).
+  cheapest wins first: 300dpi default consideration (readability now
+  confirmed; decision + proof pending), conditional poppler for color
+  (~1.6s, small).

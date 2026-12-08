@@ -368,8 +368,8 @@ the miss branch tries it first and falls back to the i386 binary on exit 3
 `.../cupswrapper/brcupsconf_native` (755). Parity matrix 5/7 identical;
 the 2 diffs fix binary bugs (ignored `Resolution=`/`Copies=` — multi-copy
 printed 1 page before). Proven live: miss job 86 in 16s (was 27s);
-`lp -n 2` writes `Copies=2` and completes. Idempotent, backup
-`.bak-brcups-native`. DO NOT MERGE until proof_e/proof_f eyeballed.
+`lp -n 2` writes `Copies=2` and completes (eyeball confirmed 2026-12-08).
+Idempotent, backup `.bak-brcups-native`.
 
 ---
 
