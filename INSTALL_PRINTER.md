@@ -370,8 +370,8 @@ the BRCUPS cache block (hit and miss): `150dpi→150/Draft`,
 `600x600/600x1200/1200` fall back to 600/Normal (they hang >30s).
 `ensure_valid_resolution()` now emits only the 3 valid choices.
 Proven 2026-12-08: job 83 `-o Resolution=300dpi` wrote `300/Fast`,
-completed 21s vs 27s at 600 with zero errors (user eyeball of the 300dpi
-page pending before merge).
+completed 21s vs 27s at 600 with zero errors; user eyeball of the 300dpi
+page confirmed readable 2026-12-08 (reprint jobs 93–95).
 
 ---
 
