@@ -101,6 +101,6 @@ each has `page_log` entry + `brlpdwrapper START/END exit=0`.
 `./verify_queue.sh --yes` PASS: sequential 84→85, both visible
 simultaneously; WARN `no Print-Job` is the known Create-Job artifact.
 PPD live trimmed 6→3 choices (`lpoptions` shows `150dpi 300dpi *600dpi`).
-USER EYEBALL PENDING at printer: text pages proof_b (600/miss), proof_c
-(600/hit), proof_d (300dpi/Fast) + 2 verify pages — please confirm the
-300dpi page reads cleanly vs the 600dpi pages before the mapping merges.
+USER EYEBALL CONFIRMED 2026-12-08 (reprints jobs 93/94/95, shifted 5 lines
+down for the top-edge crop): all readable, 300dpi text clean vs 600dpi —
+mapping cleared for merge.

@@ -357,6 +357,22 @@ v1→v2 auto-upgrade + path migration included). Idempotent
 in production: identical text jobs 81→82 went 27s→15s (12s saved), zero
 errors, `page_log` + `START/END exit=0`.
 
+### `ensure_resolution_mapping()`
+
+Speed + correctness fix (see `PLAN_SPEED_OPTIMIZATION.md` §2/§6):
+`ensure_valid_resolution()` renames PPD choices to numeric DPI, but the
+i386 `brcupsconfpt1` only understands stock `RResolution` names, so it
+ignores `Resolution=300dpi` and leaves the RCFILE at 600/Normal (job 79
+proven — selection dead, every job pays full 600dpi cost). The function
+patches `brlpdwrapperdcp130c(.real)` with a native fixup that runs after
+the BRCUPS cache block (hit and miss): `150dpi→150/Draft`,
+`300dpi→300/Fast`, default `600/Normal`; unsupported
+`600x600/600x1200/1200` fall back to 600/Normal (they hang >30s).
+`ensure_valid_resolution()` now emits only the 3 valid choices.
+Proven 2026-12-08: job 83 `-o Resolution=300dpi` wrote `300/Fast`,
+completed 21s vs 27s at 600 with zero errors; user eyeball of the 300dpi
+page confirmed readable 2026-12-08 (reprint jobs 93–95).
+
 ---
 
 ## 13. Test Print

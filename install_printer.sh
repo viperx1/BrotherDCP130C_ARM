@@ -1557,6 +1557,8 @@ esac\
         fi
         # Speed: skip 11s qemu brcupsconfpt1 on repeated options (cached).
         ensure_brcups_cache "$brother_filter" || true
+        # Speed: restore numeric->driver resolution mapping (300dpi Fast etc).
+        ensure_resolution_mapping "$brother_filter" || true
     fi
 
     # Restart CUPS to pick up new filters
@@ -1746,6 +1748,8 @@ SHIM
     # Speed: ensure the 11s-qemu cache exists on the real filter too
     # (covers upgrades where .real predates the cache patch).
     ensure_brcups_cache || true
+    # Speed: ensure numeric->driver resolution mapping exists too.
+    ensure_resolution_mapping || true
 
     # 4. Logrotate so the persistent log never fills the Pi's SD card
     if [[ -d /etc/logrotate.d ]]; then
@@ -2019,9 +2023,21 @@ ensure_valid_resolution() {
     else
         bad=$(awk '/^\*OpenUI \*Resolution/{inb=1} inb && /^\*Resolution[ \t]/{print} /^\*CloseUI: \*Resolution/{inb=0}' "$ppd" 2>/dev/null | grep -v -E '^\*Resolution[ \t][0-9]+(x[0-9]+)?dpi/' || true)
     fi
+    # Also trim unsupported high modes (600x600/Fine, 600x1200/Photo,
+    # 1200/Highest hang >30s in brdcp130cfilter - see PLAN_SPEED_OPTIMIZATION
+    # §2). A 6-choice numeric PPD is otherwise "valid" but must be trimmed.
+    local unsupported=""
     if [[ -z "$bad" ]]; then
-        log_info "PPD Resolution choices already valid in $ppd."
-        return 0
+        if [[ -n "$use_sudo" ]]; then
+            unsupported=$($use_sudo grep -E '^\*Resolution[ \t](600x600dpi|600x1200dpi|1200dpi)/' "$ppd" 2>/dev/null || true)
+        else
+            unsupported=$(grep -E '^\*Resolution[ \t](600x600dpi|600x1200dpi|1200dpi)/' "$ppd" 2>/dev/null || true)
+        fi
+        if [[ -z "$unsupported" ]]; then
+            log_info "PPD Resolution choices already valid in $ppd."
+            return 0
+        fi
+        log_info "Trimming unsupported Resolution modes (Fine/Photo/Highest hang) in $ppd."
     fi
     src=$(mktemp)
     tmp=$(mktemp)
@@ -2038,9 +2054,6 @@ ensure_valid_resolution() {
             print "*Resolution 150dpi/Fast: \"\""
             print "*Resolution 300dpi/Fast Normal: \"\""
             print "*Resolution 600dpi/Normal: \"\""
-            print "*Resolution 600x600dpi/Fine: \"\""
-            print "*Resolution 600x1200dpi/Photo: \"\""
-            print "*Resolution 1200dpi/Highest: \"\""
             inb=1; next
         }
         inb && /^\*CloseUI: \*Resolution/ { print "*CloseUI: *Resolution"; inb=0; next }
@@ -2521,6 +2534,82 @@ PYEOF
         fi
         rm -f "$tmp"
         log_info "Installed BRCUPS cache in $f (skips 11s qemu on repeated options)."
+    done
+}
+
+# ensure_resolution_mapping: restore driver resolution control (speed).
+# Proven 2026-12-08 (see PLAN_SPEED_OPTIMIZATION.md §2): ensure_valid_resolution
+# renamed PPD choices to numeric DPI to silence CUPS `Bad resolution`, but the
+# i386 brcupsconfpt1 only understands stock RResolution names, so it ignores
+# `Resolution=300dpi` and leaves RCFILE at 600/Normal (job 79 proven). Selection
+# is dead and every job pays full 600dpi cost (92MB PPM, 24s qemu, 1.9MB USB).
+# This patch inserts a native fixup in brlpdwrapperdcp130c.real AFTER the BRCUPS
+# cache block (runs on hit AND miss): it maps CUPSOPTION Resolution to RCFILE:
+# 150dpi->150/Draft (227KB, 7-9s), 300dpi->300/Fast (785-907KB, 12-18s),
+# 600dpi->600/Normal (1.7MB, 24s). Unknown/unsupported (600x600/Fine,
+# 600x1200/Photo, 1200/Highest - all hang >30s with current psconvertij2)
+# fall back to 600/Normal. Idempotent, backup .bak-resolution-map.
+ensure_resolution_mapping() {
+    local filter_real="${1:-}"
+    local candidates=()
+    if [[ -n "$filter_real" ]]; then
+        candidates=("$filter_real")
+    else
+        candidates=(/usr/lib/cups/filter/brlpdwrapperdcp130c.real /usr/libexec/cups/filter/brlpdwrapperdcp130c.real)
+    fi
+    local f
+    for f in "${candidates[@]}"; do
+        if [[ ! -f "$f" ]]; then
+            continue
+        fi
+        if grep -q 'Resolution mapping' "$f" 2>/dev/null; then
+            log_info "Resolution mapping already installed in $f."
+            continue
+        fi
+        if ! grep -q 'filterdcp130c' "$f" 2>/dev/null; then
+            log_warn "No filterdcp130c call in $f; skipping resolution mapping."
+            continue
+        fi
+        local use_sudo=""
+        if [[ "$f" == /usr/* || "$f" == /etc/* ]] && [[ $EUID -ne 0 ]]; then
+            use_sudo="sudo"
+        fi
+        $use_sudo cp -n "$f" "${f}.bak-resolution-map" 2>/dev/null || true
+        local tmp
+        tmp=$(mktemp)
+        FILTER_REAL="$f" python3 - "$f" "$tmp" << 'PYEOF'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src) as fh:
+    content = fh.read()
+anchor = 'cat    $INPUT_TEMP_PS | /usr/local/Brother/Printer/dcp130c/lpd/filterdcp130c'
+assert anchor in content, "filterdcp130c call not found"
+block = '''# --- Resolution mapping (speed): numeric DPI -> driver RResolution ---
+# brcupsconfpt1 ignores Resolution=...dpi; fix RCFILE natively (no qemu).
+_BR_RC="/usr/local/Brother/Printer/dcp130c/inf/brdcp130crc"
+_BR_RES="600"; _BR_RRES="Normal"
+case "$CUPSOPTION" in
+  *Resolution=150dpi*) _BR_RES="150"; _BR_RRES="Draft" ;;
+  *Resolution=300dpi*) _BR_RES="300"; _BR_RRES="Fast" ;;
+  *Resolution=600dpi*|*) _BR_RES="600"; _BR_RRES="Normal" ;;
+esac
+if [ -f "$_BR_RC" ]; then
+  sed -i -e "s/^Resolution=.*/Resolution=$_BR_RES/" -e "s/^RResolution=.*/RResolution=$_BR_RRES/" "$_BR_RC" 2>/dev/null || true
+fi
+# --- End Resolution mapping ---
+'''
+if block.strip() not in content:
+    content = content.replace(anchor, block + anchor, 1)
+with open(dst, "w") as out:
+    out.write(content)
+PYEOF
+        if [[ -n "$use_sudo" ]]; then
+            $use_sudo cp "$tmp" "$f" 2>/dev/null || cp "$tmp" "$f"
+        else
+            cp "$tmp" "$f"
+        fi
+        rm -f "$tmp"
+        log_info "Installed resolution mapping in $f."
     done
 }
 

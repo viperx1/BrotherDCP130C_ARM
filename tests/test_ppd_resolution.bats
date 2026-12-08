@@ -41,7 +41,7 @@ write_stock_ppd() {
     run ensure_valid_resolution "$TEST_TMPDIR/test.ppd"
     [[ "$status" -eq 0 ]]
     run grep -c -E '^\*Resolution[ \t][0-9]+(x[0-9]+)?dpi/' "$TEST_TMPDIR/test.ppd"
-    [[ "$output" == "6" ]]
+    [[ "$output" == "3" ]]
     # No named choices remain.
     run grep -E '^\*Resolution[ \t](Draft|Fast|Normal|Fine|Photo|Highest)/' "$TEST_TMPDIR/test.ppd"
     [[ "$status" -ne 0 ]]
@@ -59,12 +59,13 @@ write_stock_ppd() {
     [[ "$status" -eq 0 ]]
     run grep -q '^\*Resolution 600dpi/Normal: ""' "$TEST_TMPDIR/test.ppd"
     [[ "$status" -eq 0 ]]
-    run grep -q '^\*Resolution 600x600dpi/Fine: ""' "$TEST_TMPDIR/test.ppd"
-    [[ "$status" -eq 0 ]]
-    run grep -q '^\*Resolution 600x1200dpi/Photo: ""' "$TEST_TMPDIR/test.ppd"
-    [[ "$status" -eq 0 ]]
-    run grep -q '^\*Resolution 1200dpi/Highest: ""' "$TEST_TMPDIR/test.ppd"
-    [[ "$status" -eq 0 ]]
+    # Unsupported Fine/Photo/Highest are dropped (they hang >30s, see PLAN_SPEED_OPTIMIZATION.md §2).
+    run grep -q '600x600dpi' "$TEST_TMPDIR/test.ppd"
+    [[ "$status" -ne 0 ]]
+    run grep -q '600x1200dpi' "$TEST_TMPDIR/test.ppd"
+    [[ "$status" -ne 0 ]]
+    run grep -q '1200dpi' "$TEST_TMPDIR/test.ppd"
+    [[ "$status" -ne 0 ]]
 }
 
 @test "idempotent: second run leaves file byte-identical" {
