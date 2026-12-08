@@ -137,8 +137,8 @@ The native writer's tmp+rename left the RCFILE `lp:lp 600` (filter user +
 umask): monitoring reads broke and the offline chain failed on the
 unreadable RC. Fixed: `os.chmod(rc, 0o644)` after replace (lp stays owner,
 world-readable, lp-writable — matching binary-era accessibility).
-Regression test asserts mode 644. Live proof: next miss-write leaves
-`-rw-r--r-- lp lp` (verified on the following miss job before merge).
+Regression test asserts mode 644. Live proof job 96 (explicit-600dpi
+miss): 15s, RCFILE `-rw-r--r-- lp lp`, zero errors — merged.
 
 Known-plaintext probes (offline, piped PPM → binary, no paper):
 - all-white Letter/600/Color: 9s → 3,626B. Framing: 3,328 NUL preamble +
