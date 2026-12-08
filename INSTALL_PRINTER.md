@@ -373,6 +373,20 @@ Proven 2026-12-08: job 83 `-o Resolution=300dpi` wrote `300/Fast`,
 completed 21s vs 27s at 600 with zero errors; user eyeball of the 300dpi
 page confirmed readable 2026-12-08 (reprint jobs 93–95).
 
+### `ensure_brcups_native()`
+
+Miss-path fix (see `PLAN_SPEED_OPTIMIZATION.md` §7): even with the cache,
+every first-seen option combo paid 11s (17 qemu forks: strace-proven
+`brprintconf_dcp130c -pt/-corm/-sd/...` per option). `brcups_native.py`
+(Python3, stdlib only) applies identical RCFILE updates in-process;
+the miss branch tries it first and falls back to the i386 binary on exit 3
+(unknown value) or error. Installed to
+`.../cupswrapper/brcupsconf_native` (755). Parity matrix 5/7 identical;
+the 2 diffs fix binary bugs (ignored `Resolution=`/`Copies=` — multi-copy
+printed 1 page before). Proven live: miss job 86 in 16s (was 27s);
+`lp -n 2` writes `Copies=2` and completes (eyeball confirmed 2026-12-08).
+Idempotent, backup `.bak-brcups-native`.
+
 ---
 
 ## 13. Test Print

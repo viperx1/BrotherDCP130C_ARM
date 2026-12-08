@@ -1557,6 +1557,8 @@ esac\
         fi
         # Speed: skip 11s qemu brcupsconfpt1 on repeated options (cached).
         ensure_brcups_cache "$brother_filter" || true
+        # Speed: native in-process RCFILE writer (<0.1s) with binary fallback.
+        ensure_brcups_native "$brother_filter" || true
         # Speed: restore numeric->driver resolution mapping (300dpi Fast etc).
         ensure_resolution_mapping "$brother_filter" || true
     fi
@@ -1748,6 +1750,8 @@ SHIM
     # Speed: ensure the 11s-qemu cache exists on the real filter too
     # (covers upgrades where .real predates the cache patch).
     ensure_brcups_cache || true
+    # Speed: native RCFILE writer with binary fallback.
+    ensure_brcups_native || true
     # Speed: ensure numeric->driver resolution mapping exists too.
     ensure_resolution_mapping || true
 
@@ -2610,6 +2614,105 @@ PYEOF
         fi
         rm -f "$tmp"
         log_info "Installed resolution mapping in $f."
+    done
+}
+
+# ensure_brcups_native: replace the 17-fork i386 config writer (11s/miss).
+# Proven 2026-12-08 (Pi strace): brcupsconfpt1 forks /usr/bin/brprintconf_dcp130c
+# once per option (17 forks for a default job: -pt/-corm/-sd/-bidir/...), each
+# ~0.6s under qemu-user-static. brcups_native.py applies identical RCFILE
+# updates in-process (<0.1s), validated dict-identical across a 7-case matrix
+# (the 2 diffs are binary bugs it fixes: ignored Resolution= and Copies=).
+# Installs the script to the cupswrapper dir, then patches the miss branch of
+# the BRCUPS cache block in brlpdwrapperdcp130c.real: try native first, fall
+# back to the i386 binary on exit 3 (unknown value) or any error. Cache-hit
+# path unchanged (skips both). Idempotent, backup .bak-brcups-native.
+ensure_brcups_native() {
+    local filter_real="${1:-}"
+    local src_script="${2:-}"
+    local candidates=()
+    if [[ -n "$filter_real" ]]; then
+        candidates=("$filter_real")
+    else
+        candidates=(/usr/lib/cups/filter/brlpdwrapperdcp130c.real /usr/libexec/cups/filter/brlpdwrapperdcp130c.real)
+    fi
+    if [[ -z "$src_script" ]]; then
+        src_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/brcups_native.py"
+    fi
+    local target="/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconf_native"
+    if [[ -f "$src_script" ]]; then
+        if [[ -w "$(dirname "$target")" ]]; then
+            cp "$src_script" "$target" 2>/dev/null || true
+            chmod 755 "$target" 2>/dev/null || true
+        else
+            sudo cp "$src_script" "$target" 2>/dev/null || log_warn "Could not install brcups_native.py to $target."
+            sudo chmod 755 "$target" 2>/dev/null || true
+        fi
+    else
+        log_warn "brcups_native.py not found at $src_script; skipping native install."
+        return 0
+    fi
+    local f
+    for f in "${candidates[@]}"; do
+        if [[ ! -f "$f" ]]; then
+            continue
+        fi
+        if grep -q 'brcupsconf_native' "$f" 2>/dev/null; then
+            log_info "Native brcups already wired in $f."
+            continue
+        fi
+        if ! grep -q 'brcupsconfpt1' "$f" 2>/dev/null; then
+            log_warn "No brcupsconfpt1 block in $f; skipping native wiring."
+            continue
+        fi
+        local use_sudo=""
+        if [[ "$f" == /usr/* || "$f" == /etc/* ]] && [[ $EUID -ne 0 ]]; then
+            use_sudo="sudo"
+        fi
+        $use_sudo cp -n "$f" "${f}.bak-brcups-native" 2>/dev/null || true
+        local tmp
+        tmp=$(mktemp)
+        FILTER_REAL="$f" python3 - "$f" "$tmp" << 'PYEOF'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src) as fh:
+    content = fh.read()
+old = '''if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
+  if [ $DEBUG = 0 ]; then
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
+  else
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
+  fi
+fi'''
+new = '''_BRCUPS_NATIVE="/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconf_native"
+_BRCUPS_NATIVE_OK=0
+if [ -x "$_BRCUPS_NATIVE" ]; then
+  if "$_BRCUPS_NATIVE" DCP130C "$PPDC" 0 "$CUPSOPTION" "dcp130c" >> /dev/null 2>&1; then
+    _BRCUPS_NATIVE_OK=1
+  fi
+fi
+if [ "$_BRCUPS_NATIVE_OK" = "0" ]; then
+if [ -e "/usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1" ]; then
+  if [ $DEBUG = 0 ]; then
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC 0 "$CUPSOPTION" "dcp130c">> /dev/null
+  else
+     /usr/local/Brother/Printer/dcp130c/cupswrapper/brcupsconfpt1  DCP130C  $PPDC $LOGCLEVEL "$CUPSOPTION" "dcp130c">>$LOGFILE
+  fi
+fi
+fi'''
+if old not in content:
+    raise SystemExit("brcupsconfpt1 block not found (cache v2 not installed?)")
+content = content.replace(old, new, 1)
+with open(dst, "w") as out:
+    out.write(content)
+PYEOF
+        if [[ -n "$use_sudo" ]]; then
+            $use_sudo cp "$tmp" "$f" 2>/dev/null || cp "$tmp" "$f"
+        else
+            cp "$tmp" "$f"
+        fi
+        rm -f "$tmp"
+        log_info "Wired native brcups (fallback: i386 binary) in $f."
     done
 }
 

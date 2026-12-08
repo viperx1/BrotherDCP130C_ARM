@@ -70,6 +70,7 @@ Wrong pairs emit `ERROR: Reading pixels failed` but still produce output
 - `measure_speed.sh` (new): offline per-stage `date +%s.%N` timing + byte
   counts, no paper, no CUPS restart. Matrix: `{txt,colorPDF} × {gs,poppler}
   × {150,300,600}` where valid.
+- `brcups_native.py` + `parity_matrix.sh`: native/byte-parity harness.
 - Live: existing `/var/log/brother_dcp130c_prints.log` START/END +
   `page_log` + `lpstat -W completed` (already proven for jobs 77/78).
 - Data transfers: every stage output `stat -c%s` logged; USB bytes =
@@ -104,3 +105,47 @@ PPD live trimmed 6→3 choices (`lpoptions` shows `150dpi 300dpi *600dpi`).
 USER EYEBALL CONFIRMED 2026-12-08 (reprints jobs 93/94/95, shifted 5 lines
 down for the top-edge crop): all readable, 300dpi text clean vs 600dpi —
 mapping cleared for merge.
+
+## 7. Native brcups replacement (proven 2026-12-08, jobs 86–89)
+
+strace showed `brcupsconfpt1` is a fork-per-option wrapper: it runs
+`/usr/bin/brprintconf_dcp130c` (another i386 ELF) 17×/job
+(`-pt/-corm/-sd/-bidir/-mirro/-ce/-cm/-doc/-ht/-md/-thick/-copy/-brit/
+-cont/-red/-green/-blue/-reso` implied), each ~0.6s under qemu = ~11s.
+`brcups_native.py` applies identical RCFILE updates in-process (<0.1s);
+the miss branch tries native first, falls back to the binary on exit 3.
+Parity matrix (`parity_matrix.sh`, RCFILE dict-compare, 7 cases): 5/7
+identical; the 2 diffs are binary bugs the native fixes — ignored
+`Resolution=` (dead selection, §2) and ignored `Copies=` (multi-copy jobs
+printed 1 page; native writes `Copies=2` correctly).
+
+Production proof (live, zero `error|fail|not available|Reading pixels`
+for jobs 86–89, all `exit=0` + `page_log`):
+- Job 86 (`-o Resolution=600dpi`, forced miss): 01:01:02→01:01:18 = **16s**
+  vs 27s old miss (native saves ~11s on the miss path).
+- Job 87 (`lp -n 2`): RCFILE `Copies=2`, completed 50s. USER EYEBALL
+  CONFIRMED 2026-12-08 (reprint jobs 93–95 readable, proof_f 2-sheet
+  behavior as designed).
+- Jobs 88/89 (`verify_queue.sh --yes`): PASS (sequential, both visible),
+  18s/17s hits.
+
+## 8. brfilter RE status (deferred — biggest lever, highest risk)
+
+Known-plaintext probes (offline, piped PPM → binary, no paper):
+- all-white Letter/600/Color: 9s → 3,626B. Framing: 3,328 NUL preamble +
+  55B job header (`ESC | ... ESC @ ... R...I1...`) + body + `FF ESC @`.
+  White body = 12 × [`I1` + 6×`46 88 0e`] (72 white-triples for 6,360 lines).
+- Single black row 0: +1,232B. Encoding is PackBits-like (`5A` = 91-literal
+  runs; `FF xx` repeat codes; `84/88/8C...` repeat headers), per-plane.
+- all-black: 79s → 446KB. all-red: 87s → **16MB** (diffusion halftone
+  explodes saturated solids — Photo/Natural composite path).
+- Output is DETERMINISTIC (byte-identical reruns) → any future parallel or
+  native encoder is validatable offline via `cmp`.
+- Hypothesis (unproven): solid black encodes all planes (= composite black
+  in Photo mode) — a K-only text path (Graphics mode) may be much faster;
+  needs its own matrix + visual proof. NOT attempted tonight.
+- Decision: native full-raster encoder deferred (must replicate Brother
+  color science + halftone + framing; weeks, print-defect risk). Next
+  cheapest wins first: 300dpi default consideration (readability now
+  confirmed; decision + proof pending), conditional poppler for color
+  (~1.6s, small).
