@@ -124,3 +124,11 @@ run_native() {
     run grep -q '^Copies=2$' "$TEST_TMPDIR/rc"
     [[ "$status" -eq 0 ]]
 }
+
+@test "replaced RCFILE stays world-readable (lp-owned 600 fix)" {
+    chmod 600 "$TEST_TMPDIR/rc"
+    run_native "PageSize=A4 Copies=1"
+    [[ "$status" -eq 0 ]]
+    run stat -c %a "$TEST_TMPDIR/rc"
+    [[ "$output" == "644" ]]
+}

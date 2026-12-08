@@ -131,6 +131,15 @@ for jobs 86–89, all `exit=0` + `page_log`):
 
 ## 8. brfilter RE status (deferred — biggest lever, highest risk)
 
+## 9. Native RCFILE permission fix (job 86+ evidence)
+
+The native writer's tmp+rename left the RCFILE `lp:lp 600` (filter user +
+umask): monitoring reads broke and the offline chain failed on the
+unreadable RC. Fixed: `os.chmod(rc, 0o644)` after replace (lp stays owner,
+world-readable, lp-writable — matching binary-era accessibility).
+Regression test asserts mode 644. Live proof job 96 (explicit-600dpi
+miss): 15s, RCFILE `-rw-r--r-- lp lp`, zero errors — merged.
+
 Known-plaintext probes (offline, piped PPM → binary, no paper):
 - all-white Letter/600/Color: 9s → 3,626B. Framing: 3,328 NUL preamble +
   55B job header (`ESC | ... ESC @ ... R...I1...`) + body + `FF ESC @`.
@@ -142,8 +151,16 @@ Known-plaintext probes (offline, piped PPM → binary, no paper):
 - Output is DETERMINISTIC (byte-identical reruns) → any future parallel or
   native encoder is validatable offline via `cmp`.
 - Hypothesis (unproven): solid black encodes all planes (= composite black
-  in Photo mode) — a K-only text path (Graphics mode) may be much faster;
-  needs its own matrix + visual proof. NOT attempted tonight.
+  in Photo mode) — a K-only text path (Graphics mode) may be much faster.
+- Mode-switching matrix (offline, realistic 20-line text + color PPM):
+  realtext base 17s/259KB vs Graphics 6s/188KB; color base 12s/785KB vs
+  Graphics 5s/64KB; Dither byte-identical to base (no effect). BUT pure
+  single-black-row synthetic input SEGFAULTS brfilter under Graphics/Dither/
+  None (qemu signal 11) while the same input is fine in Photo — a real
+  single-line memo or solid-black vector could crash the filter and fail
+  the print. DECISION: mode-switching ABANDONED (reliability first: Photo
+  path has zero errors across 30+ live jobs; 64KB-vs-785KB color output
+  would also need extensive photo proof).
 - Decision: native full-raster encoder deferred (must replicate Brother
   color science + halftone + framing; weeks, print-defect risk). Next
   cheapest wins first: 300dpi default consideration (readability now
