@@ -87,7 +87,9 @@ PRINTER_NAME="Brother_DCP_130C"
 PRINTER_UUID=""
 PRINTER_UUID_STATE_FILE="/etc/brother_dcp130c_printer_uuid"
 TMP_DIR="/tmp/brother_dcp130c_install"
-PRINTER_SHARED=false
+# Default ON so phones/tablets discover the queue via mDNS out of the box.
+# An explicit "n" at the prompt still opts out to local-only.
+PRINTER_SHARED=true
 
 # Patch lpadmin calls in a script file by commenting them out.
 # This prevents Brother's cupswrapper scripts from auto-creating printers.
@@ -156,14 +158,14 @@ check_architecture() {
 ask_printer_sharing() {
     echo
     log_info "Printer sharing allows other devices on your local network to discover and use this printer."
-    read -p "Do you want to enable printer sharing on the local network? (y/n): " -n 1 -r
+    read -p "Do you want to enable printer sharing on the local network? (Y/n): " -n 1 -r
     echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        PRINTER_SHARED=true
-        log_info "Printer sharing will be enabled."
-    else
+    if [[ $REPLY =~ ^[Nn]$ ]]; then
         PRINTER_SHARED=false
         log_info "Printer sharing will not be enabled. The printer will only be available locally."
+    else
+        PRINTER_SHARED=true
+        log_info "Printer sharing will be enabled."
     fi
 }
 
